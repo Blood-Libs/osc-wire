@@ -1,0 +1,521 @@
+/// Zero-allocation OSC 1.0 address validation and pattern matching (`*`, `?`,
+/// `[a-z]`, `[!a-z]`, `{foo,bar}`), with full semantic parity against
+/// `rosc::address` and zero regex / zero heap allocation overhead.
+namespace osc_wire
+
+/// Maximum branching steps permitted inside a single star-free choice segment
+/// to guarantee linear-time worst-case behavior on adversarial `{a,aa}^k` inputs.
+priv const MAX_CHOICE_STEPS: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Character Classification & Grammar Validation (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// True iff `b` is a valid literal OSC 1.0 address character: printable ASCII
+/// (`0x21..=0x7E`) excluding `' '`, `'#'`, `'*'`, `','`, `'/'`, `'?'`, `'['`,
+/// `']'`, `'{'`, `'}'`.
+@inline(always)
+pub fn is_address_char(b: u8) -> bool {
+    if b <= 0x20u8 || b >= 0x7Fu8 {
+        return false
+    }
+    b != 0x23u8    // '#'
+        && b != 0x2Au8 // '*'
+        && b != 0x2Cu8 // ','
+        && b != 0x2Fu8 // '/'
+        && b != 0x3Fu8 // '?'
+        && b != 0x5Bu8 // '['
+        && b != 0x5Du8 // ']'
+        && b != 0x7Bu8 // '{'
+        && b != 0x7Du8 // '}'
+}
+
+/// Validate a plain OSC method address (`verify_address` parity with `rosc`).
+/// Must start with `'/'`, contain one or more non-empty segments separated by
+/// `'/'`, and contain only `is_address_char` bytes within each segment.
+pub fn verify_address(addr: [u8]) fails { OscError } {
+    let n: u64 = addr.len()
+    if n < 2u64 || addr[0u64] != 0x2Fu8 {
+        fail .InvalidAddress { offset: 0u64 }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if addr[i] != 0x2Fu8 {
+            fail .InvalidAddress { offset: i }
+        }
+        i += 1u64
+        let seg_start: u64 = i
+        while i < n && addr[i] != 0x2Fu8 {
+            if !is_address_char(addr[i]) {
+                fail .InvalidAddress { offset: i }
+            }
+            i += 1u64
+        }
+        if i == seg_start {
+            fail .InvalidAddress { offset: seg_start }
+        }
+    }
+}
+
+/// Validate a plain OSC method address `str`.
+pub fn verify_address_str(addr: str) fails { OscError } {
+    verify_address(addr)?
+}
+
+/// Validate a `[...]` character class starting at `pat[open_pos] == '['` inside
+/// `pat[open_pos..end]`, returning the byte index immediately after `']'`.
+priv fn parse_char_class(pat: [u8], open_pos: u64, end: u64) -> u64 fails { OscError } {
+    let i: u64 = open_pos + 1u64
+    if i >= end {
+        fail .InvalidAddressPattern { offset: open_pos }
+    }
+    if pat[i] == 0x21u8 {
+        // Leading negation '!'
+        i += 1u64
+    }
+    let items: u64 = 0u64
+    while i < end && pat[i] != 0x5Du8 {
+        let c1: u8 = pat[i]
+        if !is_address_char(c1) {
+            fail .InvalidAddressPattern { offset: i }
+        }
+        // Check for range `c1 '-' c2` where c2 is an address char (`rosc` parity):
+        // note `'-'` (0x2D) is itself an address char, so trailing `'-'` before `']'`
+        // falls through as a single literal character.
+        if i + 2u64 < end && pat[i + 1u64] == 0x2Du8 && is_address_char(pat[i + 2u64]) {
+            let c2: u8 = pat[i + 2u64]
+            if c1 >= c2 {
+                fail .InvalidAddressPattern { offset: i }
+            }
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+        items += 1u64
+    }
+    if items == 0u64 || i >= end || pat[i] != 0x5Du8 {
+        fail .InvalidAddressPattern { offset: open_pos }
+    }
+    i + 1u64
+}
+
+/// Validate a `{a,b,...}` choice group starting at `pat[open_pos] == '{'` inside
+/// `pat[open_pos..end]`, returning the byte index immediately after `'}'`.
+priv fn parse_choice(pat: [u8], open_pos: u64, end: u64) -> u64 fails { OscError } {
+    let i: u64 = open_pos + 1u64
+    while true {
+        let item_start: u64 = i
+        while i < end && is_address_char(pat[i]) {
+            i += 1u64
+        }
+        if i == item_start || i >= end {
+            fail .InvalidAddressPattern { offset: open_pos }
+        }
+        let sep: u8 = pat[i]
+        if sep == 0x2Cu8 {
+            // ',' — another non-empty alternative must follow
+            i += 1u64
+        } else if sep == 0x7Du8 {
+            // '}' — end of choice
+            return i + 1u64
+        } else {
+            fail .InvalidAddressPattern { offset: i }
+        }
+    }
+    open_pos
+}
+
+/// Validate an OSC 1.0 address pattern (`verify_address_pattern` parity with `rosc`).
+pub fn verify_address_pattern(pat: [u8]) fails { OscError } {
+    let n: u64 = pat.len()
+    if n < 2u64 || pat[0u64] != 0x2Fu8 {
+        fail .InvalidAddressPattern { offset: 0u64 }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if pat[i] != 0x2Fu8 {
+            fail .InvalidAddressPattern { offset: i }
+        }
+        i += 1u64
+        let seg_start: u64 = i
+        while i < n && pat[i] != 0x2Fu8 {
+            let b: u8 = pat[i]
+            if is_address_char(b) || b == 0x3Fu8 || b == 0x2Au8 {
+                i += 1u64
+            } else if b == 0x5Bu8 {
+                i = parse_char_class(pat, i, n)?
+            } else if b == 0x7Bu8 {
+                i = parse_choice(pat, i, n)?
+            } else {
+                fail .InvalidAddressPattern { offset: i }
+            }
+        }
+        if i == seg_start {
+            fail .InvalidAddressPattern { offset: seg_start }
+        }
+    }
+}
+
+/// Validate an OSC 1.0 address pattern `str`.
+pub fn verify_address_pattern_str(pat: str) fails { OscError } {
+    verify_address_pattern(pat)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Pattern Matching Engine (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Test whether a single validated address byte `ch` matches a validated
+/// `[...]` character class `pat[open_pos..close_after]`.
+priv fn char_class_matches(pat: [u8], open_pos: u64, close_after: u64, ch: u8) -> bool {
+    let i: u64 = open_pos + 1u64
+    let close_pos: u64 = close_after - 1u64
+    let negated: bool = false
+    if i < close_pos && pat[i] == 0x21u8 {
+        negated = true
+        i += 1u64
+    }
+    let matched: bool = false
+    while i < close_pos {
+        let c1: u8 = pat[i]
+        if i + 2u64 < close_pos && pat[i + 1u64] == 0x2Du8 && is_address_char(pat[i + 2u64]) {
+            let c2: u8 = pat[i + 2u64]
+            if ch >= c1 && ch <= c2 {
+                matched = true
+            }
+            i += 3u64
+        } else {
+            // Matching `rosc::address::CharacterClass`: extra '!' after leading '!' is ignored.
+            if c1 != 0x21u8 && ch == c1 {
+                matched = true
+            }
+            i += 1u64
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+/// Find the end index (past `']'` or `'}'`) of a validated `[...]` or `{...}` token.
+@inline(always)
+priv fn find_closing_delim(pat: [u8], open_pos: u64, p_end: u64, close_byte: u8) -> u64 {
+    std.bytes.find_byte(pat, open_pos + 1u64, p_end, close_byte) + 1u64
+}
+
+/// Match a star-free validated pattern piece `pat[p_pos..p_end]` against a prefix
+/// of `addr[a_pos..a_end]`, returning the MINIMUM end index `e` (`a_pos <= e <= a_end`)
+/// where the piece matches (or `.None` if no match). When `must_end == true`, only
+/// matches reaching `e == a_end` are accepted.
+priv fn match_star_free_piece(
+    pat: [u8],
+    p_pos0: u64,
+    p_end: u64,
+    addr: [u8],
+    a_pos0: u64,
+    a_end: u64,
+    must_end: bool,
+    mut steps: u64,
+) -> Option<u64> {
+    let pi: u64 = p_pos0
+    let ai: u64 = a_pos0
+
+    while pi < p_end {
+        let b: u8 = pat[pi]
+        if b == 0x3Fu8 {
+            // '?' matches any single address character
+            if ai >= a_end {
+                return .None
+            }
+            pi += 1u64
+            ai += 1u64
+        } else if b == 0x5Bu8 {
+            // '[...]' matches one address character in/out of the class
+            if ai >= a_end {
+                return .None
+            }
+            let next_pi: u64 = find_closing_delim(pat, pi, p_end, 0x5Du8)
+            if !char_class_matches(pat, pi, next_pi, addr[ai]) {
+                return .None
+            }
+            pi = next_pi
+            ai += 1u64
+        } else if b == 0x7Bu8 {
+            // '{alt1,alt2,...}' — try each comma-separated literal alternative
+            let close_after: u64 = find_closing_delim(pat, pi, p_end, 0x7Du8)
+            let close_pos: u64 = close_after - 1u64
+            let best: Option<u64> = .None
+            let alt_start: u64 = pi + 1u64
+            while alt_start < close_pos {
+                let comma: u64 = std.bytes.find_byte(pat, alt_start, close_pos, 0x2Cu8)
+                let alt_end: u64 = comma
+                let alt_len: u64 = alt_end - alt_start
+                if alt_len <= a_end - ai
+                    && std.bytes.eq(pat[alt_start..alt_end], addr[ai..ai + alt_len])
+                {
+                    if steps >= MAX_CHOICE_STEPS {
+                        return best
+                    }
+                    steps += 1u64
+                    let sub: Option<u64> = match_star_free_piece(
+                        pat,
+                        close_after,
+                        p_end,
+                        addr,
+                        ai + alt_len,
+                        a_end,
+                        must_end,
+                        mut steps,
+                    )
+                    if sub is .Some(end_at) {
+                        if must_end {
+                            return .Some(end_at)
+                        }
+                        if best is .Some(prev) {
+                            if end_at < prev {
+                                best = .Some(end_at)
+                            }
+                        } else {
+                            best = .Some(end_at)
+                        }
+                    }
+                }
+                if comma >= close_pos {
+                    break
+                }
+                alt_start = comma + 1u64
+            }
+            return best
+        } else {
+            // Literal address character
+            if ai >= a_end || addr[ai] != b {
+                return .None
+            }
+            pi += 1u64
+            ai += 1u64
+        }
+    }
+
+    if must_end && ai != a_end {
+        .None
+    } else {
+        .Some(ai)
+    }
+}
+
+/// Match one validated pattern segment `pat[p_start..p_end]` against one validated
+/// address segment `addr[a_start..a_end]` in linear star-split order (zero alloc,
+/// immune to `*a*a*a*b` exponential backtracking).
+priv fn match_segment(
+    pat: [u8],
+    p_start: u64,
+    p_end: u64,
+    addr: [u8],
+    a_start: u64,
+    a_end: u64,
+) -> bool {
+    // Fast path: find the first '*' in the pattern segment.
+    let star: u64 = std.bytes.find_byte(pat, p_start, p_end, 0x2Au8)
+    let steps: u64 = 0u64
+
+    if star >= p_end {
+        // No '*' in segment: entire segment must match from a_start to a_end.
+        return match_star_free_piece(pat, p_start, p_end, addr, a_start, a_end, true, mut steps) is .Some(_)
+    }
+
+    // Leading prefix before the first '*' must match starting at a_start.
+    let cur_a: u64 = a_start
+    if star > p_start {
+        let lead: Option<u64> = match_star_free_piece(pat, p_start, star, addr, a_start, a_end, false, mut steps)
+        let .Some(next_a) = lead else { return false }
+        cur_a = next_a
+    }
+
+    // Advance past consecutive '*'s.
+    let pi: u64 = star
+    while pi < p_end && pat[pi] == 0x2Au8 {
+        pi += 1u64
+    }
+
+    // Loop over middle `* piece *` segments, always committing to the earliest end index.
+    while pi < p_end {
+        let next_star: u64 = std.bytes.find_byte(pat, pi, p_end, 0x2Au8)
+        if next_star >= p_end {
+            // Final piece after the last '*': must match some suffix `addr[s..a_end]` with `s >= cur_a`.
+            let s: u64 = cur_a
+            while s <= a_end {
+                if match_star_free_piece(pat, pi, p_end, addr, s, a_end, true, mut steps) is .Some(_) {
+                    return true
+                }
+                s += 1u64
+            }
+            return false
+        }
+
+        // Middle piece `pat[pi..next_star]`: find earliest end position `e` for any `s >= cur_a`.
+        let best_end: Option<u64> = .None
+        let s: u64 = cur_a
+        while s <= a_end {
+            if best_end is .Some(be) && s >= be {
+                break
+            }
+            let cand: Option<u64> = match_star_free_piece(pat, pi, next_star, addr, s, a_end, false, mut steps)
+            if cand is .Some(e) {
+                if best_end is .Some(be) {
+                    if e < be {
+                        best_end = .Some(e)
+                    }
+                } else {
+                    best_end = .Some(e)
+                }
+            }
+            s += 1u64
+        }
+        let .Some(committed) = best_end else { return false }
+        cur_a = committed
+
+        pi = next_star
+        while pi < p_end && pat[pi] == 0x2Au8 {
+            pi += 1u64
+        }
+    }
+
+    // Pattern ended with '*' — matches everything remaining in this address segment.
+    true
+}
+
+/// Core zero-alloc matcher assuming `pat` and `addr` have already been validated.
+priv fn match_validated_segments(pat: [u8], addr: [u8]) -> bool {
+    if std.bytes.eq(pat, addr) {
+        return true
+    }
+    let pn: u64 = pat.len()
+    let an: u64 = addr.len()
+    let pi: u64 = 0u64
+    let ai: u64 = 0u64
+
+    while pi < pn && ai < an {
+        // Both start at '/'
+        pi += 1u64
+        ai += 1u64
+        let p_next: u64 = std.bytes.find_byte(pat, pi, pn, 0x2Fu8)
+        let a_next: u64 = std.bytes.find_byte(addr, ai, an, 0x2Fu8)
+        if !match_segment(pat, pi, p_next, addr, ai, a_next) {
+            return false
+        }
+        pi = p_next
+        ai = a_next
+    }
+    pi == pn && ai == an
+}
+
+/// Match an OSC 1.0 address pattern against a plain OSC method address with
+/// **zero heap allocations** (`@budget(max_heap_allocs: 0)`).
+/// Returns `false` if either `pattern` or `addr` is syntactically invalid or does
+/// not match.
+pub fn match_osc_address(pattern: [u8], addr: [u8]) -> bool {
+    let pv: Result<(), OscError> = try verify_address_pattern(pattern)
+    if pv.is_err() {
+        return false
+    }
+    let av: Result<(), OscError> = try verify_address(addr)
+    if av.is_err() {
+        return false
+    }
+    match_validated_segments(pattern, addr)
+}
+
+/// Match an OSC 1.0 address pattern `str` against a plain OSC address `str`.
+pub fn match_osc_address_str(pattern: str, addr: str) -> bool {
+    match_osc_address(pattern, addr)
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Wrappers (`OscAddress`, `OscMatcher`, `OscMatcherView`)
+// ---------------------------------------------------------------------------
+
+/// A validated plain OSC 1.0 method address (parity with `rosc::address::OscAddress`).
+@derive(Eq, Hash, Show)
+pub struct OscAddress {
+    priv raw: str,
+}
+
+/// Validate and construct an `OscAddress`.
+pub fn OscAddress.new(move address: str) -> OscAddress fails { OscError } {
+    verify_address(address)?
+    OscAddress { raw: address }
+}
+
+/// Borrow the underlying address text.
+@inline(always)
+pub fn OscAddress.as_str(a: OscAddress) -> view str {
+    a.raw
+}
+
+/// Borrow the underlying address bytes.
+@inline(always)
+pub fn OscAddress.as_bytes(a: OscAddress) -> [u8] {
+    a.raw
+}
+
+/// Zero-allocation validated OSC address pattern view over `[u8]`.
+@derive(Copy)
+pub struct OscMatcherView {
+    priv pattern: [u8],
+}
+
+/// Validate `pattern` once and return a reusable `@derive(Copy)` `OscMatcherView`.
+pub fn OscMatcherView.new(pattern: [u8]) -> OscMatcherView fails { OscError } {
+    verify_address_pattern(pattern)?
+    OscMatcherView { pattern }
+}
+
+/// Borrow the validated pattern bytes.
+@inline(always)
+pub fn OscMatcherView.pattern_bytes(m: OscMatcherView) -> [u8] {
+    m.pattern
+}
+
+/// Match an already-validated `OscAddress` with zero allocations.
+pub fn OscMatcherView.match_address(m: OscMatcherView, addr: OscAddress) -> bool {
+    match_validated_segments(m.pattern, addr.raw)
+}
+
+/// Validate and match raw address bytes with zero allocations.
+pub fn OscMatcherView.match_bytes(m: OscMatcherView, addr: [u8]) -> bool {
+    let av: Result<(), OscError> = try verify_address(addr)
+    if av.is_err() {
+        return false
+    }
+    match_validated_segments(m.pattern, addr)
+}
+
+/// Owned validated OSC address pattern matcher (parity with `rosc::address::Matcher`).
+@derive(Eq, Hash, Show)
+pub struct OscMatcher {
+    priv pattern: str,
+}
+
+/// Validate and construct an `OscMatcher`.
+pub fn OscMatcher.new(move pattern: str) -> OscMatcher fails { OscError } {
+    verify_address_pattern(pattern)?
+    OscMatcher { pattern }
+}
+
+/// Borrow the pattern string.
+@inline(always)
+pub fn OscMatcher.pattern(m: OscMatcher) -> view str {
+    m.pattern
+}
+
+/// Match a validated `OscAddress` against this pattern.
+pub fn OscMatcher.match_address(m: OscMatcher, addr: OscAddress) -> bool {
+    match_validated_segments(m.pattern, addr.raw)
+}
+
+/// Validate and match a raw address slice against this pattern.
+pub fn OscMatcher.match_bytes(m: OscMatcher, addr: [u8]) -> bool {
+    let av: Result<(), OscError> = try verify_address(addr)
+    if av.is_err() {
+        return false
+    }
+    match_validated_segments(m.pattern, addr)
+}

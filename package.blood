@@ -1,0 +1,20 @@
+/// Pure Blood zero-allocation Open Sound Control (OSC 1.0 / 1.1) binary wire
+/// codec and address pattern matcher with full semantic parity against
+/// `klingtnet/rosc 0.11.4`.
+///
+/// Provides both a zero-allocation streaming layer (`OscCursor`, `OscMessageView`,
+/// `OscBundleView`, `OscBundleIter`, `OscArgIter`, `OscArgView`, `SliceOscWriter`,
+/// `match_osc_address`, all proven under `@budget(max_heap_allocs: 0)`) and an
+/// owned ergonomic layer (`OscPacket`, `OscMessage`, `OscBundle`, `OscType`,
+/// `OscArray`, `OscTime`, `OscColor`, `OscMidiMessage`, `decode_udp`, `decode_tcp`,
+/// `decode_tcp_vec`, `encode`, `encode_into`, `encode_tcp`, `encode_into_tcp`,
+/// `OscAddress`, `OscMatcher`).
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "osc_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

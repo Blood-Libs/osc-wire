@@ -1,0 +1,181 @@
+/// Owned ergonomic OSC 1.0 / 1.1 decoder (`decode_udp`, `decode_udp_exact`,
+/// `decode_tcp`, `decode_tcp_vec`), built directly on top of the zero-allocation
+/// streaming cursor layer (`cursor.blood`).
+namespace osc_wire
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn bytes_to_owned_str(src: [u8], offset: u64) -> str fails { OscError } {
+    std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset },
+    }
+}
+
+priv fn materialize_message(m: OscMessageView) -> (u64, OscMessage) fails { OscError } {
+    let addr: str = bytes_to_owned_str(m.addr_bytes(), 0u64)?
+    let it: OscArgIter = m.args()
+    let cur: Vec<OscType> = Vec.with_capacity(m.tags_bytes().len())
+    let stack: Vec<Vec<OscType>> = Vec.new()
+
+    while true {
+        let opt: Option<OscArgView> = it.next()?
+        let .Some(arg) = opt else {
+            return (it.data_pos(), OscMessage { addr, args: cur })
+        }
+        match arg {
+            .ArrayStart => {
+                let prev: Vec<OscType> = std.mem.replace(mut cur, Vec.new())
+                stack.push(move prev)
+            },
+            .ArrayEnd => {
+                let finished: Vec<OscType> = std.mem.replace(mut cur, Vec.new())
+                let parent: Vec<OscType> = stack.pop() catch {
+                    NotFound { .. } => fail .UnmatchedArrayClose { offset: it.data_pos() },
+                }
+                cur = parent
+                cur.push(.Array(OscArray { content: finished }))
+            },
+            .Int(x) => cur.push(.Int(x)),
+            .Float(x) => cur.push(.Float(x)),
+            .String(s) => cur.push(.String(bytes_to_owned_str(s, it.data_pos())?)),
+            .Symbol(s) => cur.push(.Symbol(bytes_to_owned_str(s, it.data_pos())?)),
+            .Blob(b) => cur.push(.Blob(copy_slice_to_vec(b))),
+            .Time(t) => cur.push(.Time(t)),
+            .Long(x) => cur.push(.Long(x)),
+            .Double(x) => cur.push(.Double(x)),
+            .Char(cp) => cur.push(.Char(cp)),
+            .Color(c) => cur.push(.Color(c)),
+            .Midi(mi) => cur.push(.Midi(mi)),
+            .Bool(b) => cur.push(.Bool(b)),
+            .Nil => cur.push(.Nil),
+            .Inf => cur.push(.Inf),
+        }
+    }
+    (it.data_pos(), OscMessage { addr, args: cur })
+}
+
+priv fn materialize_bundle(b: OscBundleView) -> OscBundle fails { OscError } {
+    let it: OscBundleIter = b.iter()
+    let content: Vec<OscPacket> = Vec.new()
+    while true {
+        let opt: Option<OscPacketView> = it.next_packet()?
+        let .Some(pkt) = opt else {
+            return OscBundle { timetag: b.timetag, content }
+        }
+        match pkt {
+            .Message(m) => {
+                let (end_pos, owned_msg): (u64, OscMessage) = materialize_message(m)?
+                if end_pos != m.len() {
+                    fail .TrailingBytes { offset: end_pos, remaining: m.len() - end_pos }
+                }
+                content.push(.Message(move owned_msg))
+            },
+            .Bundle(sub) => {
+                let owned_sub: OscBundle = materialize_bundle(sub)?
+                content.push(.Bundle(move owned_sub))
+            },
+        }
+    }
+    OscBundle { timetag: b.timetag, content }
+}
+
+/// Decode one UDP OSC packet with explicit anti-DoS `limits`, returning
+/// `(remainder_slice, OscPacket)` matching `rosc::decoder::decode_udp`.
+pub fn decode_udp_with_limits(msg: [u8], limits: OscLimits) -> ([u8], OscPacket) fails { OscError } {
+    let view: OscPacketView = parse_packet_view_at_depth(msg, 0u32, limits)?
+    match view {
+        .Message(m) => {
+            let (end_pos, owned_msg): (u64, OscMessage) = materialize_message(m)?
+            (msg[end_pos..msg.len()], .Message(move owned_msg))
+        },
+        .Bundle(b) => {
+            let owned_bundle: OscBundle = materialize_bundle(b)?
+            (msg[msg.len()..msg.len()], .Bundle(move owned_bundle))
+        },
+    }
+}
+
+/// Decode one UDP OSC packet with `OscLimits.default()`, returning
+/// `(remainder_slice, OscPacket)` matching `rosc::decoder::decode_udp`.
+pub fn decode_udp(msg: [u8]) -> ([u8], OscPacket) fails { OscError } {
+    decode_udp_with_limits(msg, OscLimits.default())?
+}
+
+/// Decode a single complete UDP OSC packet, failing with `OscError.TrailingBytes`
+/// if any bytes remain unconsumed.
+pub fn decode_udp_exact(msg: [u8]) -> OscPacket fails { OscError } {
+    let (tail, pkt): ([u8], OscPacket) = decode_udp_with_limits(msg, OscLimits.default())?
+    if tail.len() > 0u64 {
+        fail .TrailingBytes { offset: msg.len() - tail.len(), remaining: tail.len() }
+    }
+    pkt
+}
+
+/// Decode a single complete UDP OSC packet with explicit `limits`, failing with
+/// `OscError.TrailingBytes` if any bytes remain unconsumed.
+pub fn decode_udp_exact_with_limits(msg: [u8], limits: OscLimits) -> OscPacket fails { OscError } {
+    let (tail, pkt): ([u8], OscPacket) = decode_udp_with_limits(msg, limits)?
+    if tail.len() > 0u64 {
+        fail .TrailingBytes { offset: msg.len() - tail.len(), remaining: tail.len() }
+    }
+    pkt
+}
+
+/// Decode one OSC 1.0 TCP length-prefixed packet with explicit `limits`, returning
+/// `(remainder_slice, Option<OscPacket>)` matching `rosc::decoder::decode_tcp`.
+/// Returns `(msg, .None)` when a valid length prefix exceeds currently buffered bytes.
+pub fn decode_tcp_with_limits(
+    msg: [u8],
+    limits: OscLimits,
+) -> ([u8], Option<OscPacket>) fails { OscError } {
+    let frame_opt: Option<TcpFrameView> = parse_tcp_frame(msg)?
+    let .Some(frame) = frame_opt else {
+        return (msg, .None)
+    }
+    let pkt: OscPacket = decode_udp_exact_with_limits(frame.packet_bytes, limits)?
+    (frame.remainder, .Some(move pkt))
+}
+
+/// Decode one OSC 1.0 TCP length-prefixed packet with `OscLimits.default()`,
+/// returning `(remainder_slice, Option<OscPacket>)`.
+pub fn decode_tcp(msg: [u8]) -> ([u8], Option<OscPacket>) fails { OscError } {
+    decode_tcp_with_limits(msg, OscLimits.default())?
+}
+
+/// Decode all complete OSC 1.0 TCP length-prefixed packets buffered in `msg`
+/// with explicit `limits`, returning `(unconsumed_tail, Vec<OscPacket>)` matching
+/// `rosc::decoder::decode_tcp_vec`.
+pub fn decode_tcp_vec_with_limits(
+    msg: [u8],
+    limits: OscLimits,
+) -> ([u8], Vec<OscPacket>) fails { OscError } {
+    let cur: [u8] = msg
+    let packets: Vec<OscPacket> = Vec.new()
+    while cur.len() > 0u64 {
+        if cur.len() < 4u64 {
+            return (cur, packets)
+        }
+        let (rem, opt_pkt): ([u8], Option<OscPacket>) = decode_tcp_with_limits(cur, limits)?
+        let .Some(pkt) = opt_pkt else {
+            return (rem, packets)
+        }
+        packets.push(move pkt)
+        cur = rem
+    }
+    (cur, packets)
+}
+
+/// Decode all complete OSC 1.0 TCP length-prefixed packets buffered in `msg`
+/// with `OscLimits.default()`.
+pub fn decode_tcp_vec(msg: [u8]) -> ([u8], Vec<OscPacket>) fails { OscError } {
+    decode_tcp_vec_with_limits(msg, OscLimits.default())?
+}

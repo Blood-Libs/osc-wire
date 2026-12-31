@@ -1,0 +1,714 @@
+/// Zero-allocation streaming OSC 1.0 / 1.1 binary wire decoder over `[u8]`.
+///
+/// Every view and iterator (`OscCursor`, `OscPacketView`, `OscMessageView`,
+/// `OscBundleView`, `OscBundleIter`, `OscArgIter`, `OscArgView`, `TcpFrameView`)
+/// is a compact single-cache-line `@derive(Copy)` value performing zero heap
+/// allocations (verified under `@budget(max_heap_allocs: 0)`).
+namespace osc_wire
+
+// ---------------------------------------------------------------------------
+// Low-Level Zero-Alloc Wire Scanning Helpers
+// ---------------------------------------------------------------------------
+
+/// Internal span of a validated OSC string: `raw_end` points to the first NUL
+/// byte (`data[start..raw_end]` is valid UTF-8) and `next_pos` is the 4-byte
+/// aligned offset after the NUL padding.
+@derive(Copy, Eq, Show)
+pub struct OscStringSpan {
+    pub start: u64,
+    pub raw_end: u64,
+    pub next_pos: u64,
+}
+
+/// Scan and validate an OSC string starting at `pos` within `data[0..end]`.
+/// Validates NUL termination, 4-byte alignment padding (1..4 zeros under
+/// `strict_padding`), and SIMD UTF-8 validity with zero heap allocations.
+@inline
+pub fn scan_osc_string(
+    data: [u8],
+    pos: u64,
+    end: u64,
+    strict_padding: bool,
+) -> OscStringSpan fails { OscError } {
+    if pos >= end {
+        fail .UnexpectedEof { offset: pos, needed: 4u64, available: 0u64 }
+    }
+    let nul: u64 = std.bytes.find_byte(data, pos, end, 0u8)
+    if nul >= end {
+        fail .MissingNullTerminator { offset: pos }
+    }
+    let slen: u64 = nul - pos
+    let padded: u64 = padded_string_len(slen)
+    let avail: u64 = end - pos
+    if avail < padded {
+        fail .UnexpectedEof { offset: pos, needed: padded, available: avail }
+    }
+    let next_pos: u64 = pos + padded
+    if strict_padding {
+        let p: u64 = nul + 1u64
+        while p < next_pos {
+            let b: u8 = data[p]
+            if b != 0u8 {
+                fail .NonZeroPadding { offset: p, raw: b }
+            }
+            p += 1u64
+        }
+    }
+    if slen > 0u64 {
+        std.bytes.validate_utf8(data[pos..nul]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { offset: pos },
+        }
+    }
+    OscStringSpan { start: pos, raw_end: nul, next_pos }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Argument View & Streaming Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single decoded OSC 1.0 / 1.1 argument or array delimiter.
+@derive(Copy)
+pub enum OscArgView {
+    /// 32-bit signed integer (`i`).
+    Int(i32)
+    /// 32-bit IEEE-754 float (`f`).
+    Float(f32)
+    /// Validated UTF-8 byte slice (`s`), zero-copy from the input packet.
+    String([u8])
+    /// Validated UTF-8 symbol byte slice (`S`), zero-copy from the input packet.
+    Symbol([u8])
+    /// Raw opaque byte slice (`b`), zero-copy from the input packet.
+    Blob([u8])
+    /// 64-bit NTP fixed-point timestamp (`t`).
+    Time(OscTime)
+    /// 64-bit signed integer (`h`).
+    Long(i64)
+    /// 64-bit IEEE-754 double (`d`).
+    Double(f64)
+    /// Validated Unicode scalar value (`c`).
+    Char(u32)
+    /// 32-bit RGBA color (`r`).
+    Color(OscColor)
+    /// 4-byte MIDI message (`m`).
+    Midi(OscMidiMessage)
+    /// Boolean (`T` / `F`).
+    Bool(bool)
+    /// Nil (`N`).
+    Nil
+    /// Infinitum (`I`).
+    Inf
+    /// Start of a nested OSC array (`[`).
+    ArrayStart
+    /// End of a nested OSC array (`]`).
+    ArrayEnd
+}
+
+/// Zero-allocation streaming iterator over the arguments of an `OscMessageView`
+/// (56 bytes, fits in a single cache line).
+@derive(Copy)
+pub struct OscArgIter {
+    priv data: [u8],
+    priv tag_pos: u32,
+    priv tag_end: u32,
+    priv data_pos: u32,
+    priv array_depth: u32,
+    priv arg_count: u32,
+    priv limits: OscLimits,
+}
+
+/// Current byte offset in the message payload buffer.
+/// Once `next()` returns `.None`, `data_pos()` is the exact end byte offset of
+/// the OSC message inside the input slice.
+@inline(always)
+pub fn OscArgIter.data_pos(it: OscArgIter) -> u64 {
+    it.data_pos.to_u64()
+}
+
+/// Remaining unread type tags (including `[` and `]` array markers).
+@inline(always)
+pub fn OscArgIter.remaining_tags(it: OscArgIter) -> u64 {
+    if it.tag_pos >= it.tag_end { 0u64 } else { (it.tag_end - it.tag_pos).to_u64() }
+}
+
+/// Current nested `[`...`]` array depth.
+@inline(always)
+pub fn OscArgIter.array_depth(it: OscArgIter) -> u64 {
+    it.array_depth.to_u64()
+}
+
+/// Total number of scalar arguments decoded so far.
+@inline(always)
+pub fn OscArgIter.arg_count(it: OscArgIter) -> u64 {
+    it.arg_count.to_u64()
+}
+
+/// Decode the next argument or array boundary in wire order with zero allocations.
+/// Returns `.None` once all type tags are consumed and all opened arrays are closed.
+@inline
+pub fn OscArgIter.next(mut it: OscArgIter) -> Option<OscArgView> fails { OscError } {
+    if it.tag_pos >= it.tag_end {
+        if it.array_depth != 0u32 {
+            fail .UnclosedArray { depth: it.array_depth.to_u64() }
+        }
+        return .None
+    }
+    let tag_off: u64 = it.tag_pos.to_u64()
+    let tag: u8 = it.data[tag_off]
+    it.tag_pos += 1u32
+
+    if tag == 0x5Bu8 {
+        // '[' Array start
+        if it.array_depth >= it.limits.max_depth {
+            fail .MaxDepthExceeded { max_depth: it.limits.max_depth.to_u64() }
+        }
+        it.array_depth += 1u32
+        return .Some(.ArrayStart)
+    }
+    if tag == 0x5Du8 {
+        // ']' Array end
+        if it.array_depth == 0u32 {
+            fail .UnmatchedArrayClose { offset: tag_off }
+        }
+        it.array_depth -= 1u32
+        return .Some(.ArrayEnd)
+    }
+
+    if it.arg_count >= it.limits.max_args {
+        fail .MaxArgsExceeded { max_args: it.limits.max_args.to_u64() }
+    }
+    it.arg_count += 1u32
+
+    let pos: u64 = it.data_pos.to_u64()
+    let end: u64 = it.data.len()
+    let avail: u64 = if pos <= end { end - pos } else { 0u64 }
+
+    match tag {
+        0x69u8 => {
+            // 'i' — i32 BE
+            if avail < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+            }
+            let v: i32 = std.bytes.load_u32_be(it.data, pos).to_i32()
+            it.data_pos = (pos + 4u64).to_u32()
+            .Some(.Int(v))
+        },
+        0x66u8 => {
+            // 'f' — f32 BE
+            if avail < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+            }
+            let v: f32 = std.f32.from_bits(std.bytes.load_u32_be(it.data, pos))
+            it.data_pos = (pos + 4u64).to_u32()
+            .Some(.Float(v))
+        },
+        0x73u8 => {
+            // 's' — OSC string
+            let sp: OscStringSpan = scan_osc_string(it.data, pos, end, it.limits.strict_padding)?
+            it.data_pos = sp.next_pos.to_u32()
+            .Some(.String(it.data[sp.start..sp.raw_end]))
+        },
+        0x53u8 => {
+            // 'S' — OSC alternate / symbol string
+            let sp: OscStringSpan = scan_osc_string(it.data, pos, end, it.limits.strict_padding)?
+            it.data_pos = sp.next_pos.to_u32()
+            .Some(.Symbol(it.data[sp.start..sp.raw_end]))
+        },
+        0x62u8 => {
+            // 'b' — OSC blob (i32 BE len + payload + 0..3 zero pad)
+            if avail < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+            }
+            let raw_len: u32 = std.bytes.load_u32_be(it.data, pos)
+            if raw_len > MAX_OSC_I32_LEN {
+                fail .InvalidBlobLength { offset: pos, length: raw_len }
+            }
+            if raw_len > it.limits.max_blob_len {
+                fail .MaxBlobExceeded {
+                    length: raw_len.to_u64(),
+                    max_len: it.limits.max_blob_len.to_u64(),
+                }
+            }
+            let blen: u64 = raw_len.to_u64()
+            let padded: u64 = padded_blob_len(blen)
+            let body_start: u64 = pos + 4u64
+            let body_avail: u64 = avail - 4u64
+            if body_avail < padded {
+                fail .UnexpectedEof { offset: body_start, needed: padded, available: body_avail }
+            }
+            let body_end: u64 = body_start + blen
+            let next_pos: u64 = body_start + padded
+            if it.limits.strict_padding {
+                let p: u64 = body_end
+                while p < next_pos {
+                    let b: u8 = it.data[p]
+                    if b != 0u8 {
+                        fail .NonZeroPadding { offset: p, raw: b }
+                    }
+                    p += 1u64
+                }
+            }
+            it.data_pos = next_pos.to_u32()
+            .Some(.Blob(it.data[body_start..body_end]))
+        },
+        0x68u8 => {
+            // 'h' — i64 BE
+            if avail < 8u64 {
+                fail .UnexpectedEof { offset: pos, needed: 8u64, available: avail }
+            }
+            let v: i64 = std.bytes.load_u64_be(it.data, pos).to_i64()
+            it.data_pos = (pos + 8u64).to_u32()
+            .Some(.Long(v))
+        },
+        0x64u8 => {
+            // 'd' — f64 BE
+            if avail < 8u64 {
+                fail .UnexpectedEof { offset: pos, needed: 8u64, available: avail }
+            }
+            let v: f64 = std.f64.from_bits(std.bytes.load_u64_be(it.data, pos))
+            it.data_pos = (pos + 8u64).to_u32()
+            .Some(.Double(v))
+        },
+        0x74u8 => {
+            // 't' — OscTime (u32 BE sec + u32 BE frac)
+            if avail < 8u64 {
+                fail .UnexpectedEof { offset: pos, needed: 8u64, available: avail }
+            }
+            let sec: u32 = std.bytes.load_u32_be(it.data, pos)
+            let frac: u32 = std.bytes.load_u32_be(it.data, pos + 4u64)
+            it.data_pos = (pos + 8u64).to_u32()
+            .Some(.Time(OscTime { seconds: sec, fractional: frac }))
+        },
+        0x63u8 => {
+            // 'c' — Unicode scalar char as u32 BE
+            if avail < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+            }
+            let cp: u32 = std.bytes.load_u32_be(it.data, pos)
+            if !is_valid_unicode_scalar(cp) {
+                fail .InvalidChar { offset: pos, codepoint: cp }
+            }
+            it.data_pos = (pos + 4u64).to_u32()
+            .Some(.Char(cp))
+        },
+        0x72u8 => {
+            // 'r' — RGBA color (4 bytes)
+            if avail < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+            }
+            let c: OscColor = OscColor {
+                red: it.data[pos],
+                green: it.data[pos + 1u64],
+                blue: it.data[pos + 2u64],
+                alpha: it.data[pos + 3u64],
+            }
+            it.data_pos = (pos + 4u64).to_u32()
+            .Some(.Color(c))
+        },
+        0x6Du8 => {
+            // 'm' — 4-byte MIDI message
+            if avail < 4u64 {
+                fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+            }
+            let m: OscMidiMessage = OscMidiMessage {
+                port: it.data[pos],
+                status: it.data[pos + 1u64],
+                data1: it.data[pos + 2u64],
+                data2: it.data[pos + 3u64],
+            }
+            it.data_pos = (pos + 4u64).to_u32()
+            .Some(.Midi(m))
+        },
+        0x54u8 => .Some(.Bool(true)),  // 'T'
+        0x46u8 => .Some(.Bool(false)), // 'F'
+        0x4Eu8 => .Some(.Nil),         // 'N'
+        0x49u8 => .Some(.Inf),         // 'I'
+        _ => fail .UnknownTypeTag { offset: tag_off, tag },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Message, Bundle & Packet Views
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a parsed OSC message header over `[u8]` (48 bytes).
+/// Iterate its arguments in one pass via `args()`.
+@derive(Copy)
+pub struct OscMessageView {
+    pub data: [u8],
+    pub addr_end: u32,
+    pub tags_start: u32,
+    pub tags_end: u32,
+    pub args_start: u32,
+    pub limits: OscLimits,
+}
+
+/// Borrow the validated UTF-8 address bytes (excluding the NUL terminator).
+@inline(always)
+pub fn OscMessageView.addr_bytes(m: OscMessageView) -> [u8] {
+    m.data[0u64..m.addr_end.to_u64()]
+}
+
+/// Borrow the raw type tag bytes AFTER the leading `','` (excluding NUL).
+@inline(always)
+pub fn OscMessageView.tags_bytes(m: OscMessageView) -> [u8] {
+    m.data[m.tags_start.to_u64()..m.tags_end.to_u64()]
+}
+
+/// Byte length of the underlying message slice.
+@inline(always)
+pub fn OscMessageView.len(m: OscMessageView) -> u64 {
+    m.data.len()
+}
+
+/// Create a zero-allocation `OscArgIter` over this message's arguments.
+@inline(always)
+pub fn OscMessageView.args(m: OscMessageView) -> OscArgIter {
+    OscArgIter {
+        data: m.data,
+        tag_pos: m.tags_start,
+        tag_end: m.tags_end,
+        data_pos: m.args_start,
+        array_depth: 0u32,
+        arg_count: 0u32,
+        limits: m.limits,
+    }
+}
+
+/// Scan and validate every argument of `m`, returning the exact byte end offset
+/// of the message inside `m.data`.
+pub fn OscMessageView.validate_end(m: OscMessageView) -> u64 fails { OscError } {
+    let it: OscArgIter = m.args()
+    while true {
+        let next_arg: Option<OscArgView> = it.next()?
+        if next_arg is .None {
+            return it.data_pos()
+        }
+    }
+    it.data_pos()
+}
+
+/// Zero-copy view of an OSC `#bundle` header over `[u8]` (48 bytes).
+@derive(Copy)
+pub struct OscBundleView {
+    pub data: [u8],
+    pub timetag: OscTime,
+    pub depth: u32,
+    pub limits: OscLimits,
+}
+
+/// Create a zero-allocation `OscBundleIter` over the elements of this bundle.
+@inline(always)
+pub fn OscBundleView.iter(b: OscBundleView) -> OscBundleIter {
+    OscBundleIter {
+        data: b.data,
+        pos: 16u32,
+        depth: b.depth,
+        limits: b.limits,
+    }
+}
+
+/// Zero-allocation streaming iterator over the length-prefixed elements of an
+/// `OscBundleView` (40 bytes).
+@derive(Copy)
+pub struct OscBundleIter {
+    priv data: [u8],
+    priv pos: u32,
+    priv depth: u32,
+    priv limits: OscLimits,
+}
+
+/// Current byte offset inside the enclosing bundle buffer.
+@inline(always)
+pub fn OscBundleIter.pos(it: OscBundleIter) -> u64 {
+    it.pos.to_u64()
+}
+
+/// Remaining unread bytes in the enclosing bundle.
+@inline(always)
+pub fn OscBundleIter.remaining(it: OscBundleIter) -> u64 {
+    let p: u64 = it.pos.to_u64()
+    if p >= it.data.len() { 0u64 } else { it.data.len() - p }
+}
+
+/// Yield the raw byte slice of the next bundle element, validating its 4-byte
+/// big-endian length prefix (`1..=i32.MAX` and `<= remaining`).
+@inline
+pub fn OscBundleIter.next_element_bytes(mut it: OscBundleIter) -> Option<[u8]> fails { OscError } {
+    let pos: u64 = it.pos.to_u64()
+    let end: u64 = it.data.len()
+    if pos >= end {
+        return .None
+    }
+    let avail: u64 = end - pos
+    if avail < 4u64 {
+        fail .UnexpectedEof { offset: pos, needed: 4u64, available: avail }
+    }
+    let raw_len: u32 = std.bytes.load_u32_be(it.data, pos)
+    if raw_len == 0u32 || raw_len > MAX_OSC_I32_LEN {
+        fail .InvalidBundleLength { offset: pos, length: raw_len }
+    }
+    let elem_len: u64 = raw_len.to_u64()
+    let body_start: u64 = pos + 4u64
+    let body_avail: u64 = avail - 4u64
+    if elem_len > body_avail {
+        fail .BundleShorterThanExpected { offset: pos, declared: elem_len, available: body_avail }
+    }
+    let body_end: u64 = body_start + elem_len
+    it.pos = body_end.to_u32()
+    .Some(it.data[body_start..body_end])
+}
+
+/// Decode the next bundle element as a nested `OscPacketView`, enforcing
+/// `OscLimits.max_depth`.
+@inline
+pub fn OscBundleIter.next_packet(mut it: OscBundleIter) -> Option<OscPacketView> fails { OscError } {
+    let elem_opt: Option<[u8]> = it.next_element_bytes()?
+    let .Some(elem) = elem_opt else { return .None }
+    if it.depth >= it.limits.max_depth {
+        fail .MaxDepthExceeded { max_depth: it.limits.max_depth.to_u64() }
+    }
+    .Some(parse_packet_view_at_depth(elem, it.depth + 1u32, it.limits)?)
+}
+
+/// Zero-copy view of either an OSC message or an OSC bundle.
+@derive(Copy)
+pub enum OscPacketView {
+    Message(OscMessageView)
+    Bundle(OscBundleView)
+}
+
+/// Parse an OSC packet header (message or `#bundle`) at nesting depth `depth`
+/// with zero heap allocations.
+@inline
+pub fn parse_packet_view_at_depth(
+    data: [u8],
+    depth: u32,
+    limits: OscLimits,
+) -> OscPacketView fails { OscError } {
+    let end: u64 = data.len()
+    if end == 0u64 {
+        fail .EmptyPacket
+    }
+    if end > MAX_OSC_I32_LEN.to_u64() {
+        fail .InvalidBundleLength { offset: 0u64, length: MAX_OSC_I32_LEN }
+    }
+    let b0: u8 = data[0u64]
+    if b0 == 0x2Fu8 {
+        // '/' — OSC Message
+        let addr_sp: OscStringSpan = scan_osc_string(data, 0u64, end, limits.strict_padding)?
+        let tags_sp: OscStringSpan = scan_osc_string(data, addr_sp.next_pos, end, limits.strict_padding)?
+        let tag_len: u64 = tags_sp.raw_end - tags_sp.start
+        if tag_len == 0u64 || data[tags_sp.start] != 0x2Cu8 {
+            fail .MissingTypeTagComma { offset: tags_sp.start }
+        }
+        return .Message(OscMessageView {
+            data,
+            addr_end: addr_sp.raw_end.to_u32(),
+            tags_start: (tags_sp.start + 1u64).to_u32(),
+            tags_end: tags_sp.raw_end.to_u32(),
+            args_start: tags_sp.next_pos.to_u32(),
+            limits,
+        })
+    }
+    if b0 == 0x23u8 {
+        // '#' — OSC Bundle ("#bundle\0" + 8-byte NTP time tag)
+        if end < 8u64 {
+            fail .InvalidAddressOrBundle { offset: 0u64 }
+        }
+        if std.bytes.load_u64_be(data, 0u64) != BUNDLE_MAGIC_U64 {
+            fail .InvalidAddressOrBundle { offset: 0u64 }
+        }
+        if end < 16u64 {
+            fail .UnexpectedEof { offset: 8u64, needed: 8u64, available: end - 8u64 }
+        }
+        let sec: u32 = std.bytes.load_u32_be(data, 8u64)
+        let frac: u32 = std.bytes.load_u32_be(data, 12u64)
+        return .Bundle(OscBundleView {
+            data,
+            timetag: OscTime { seconds: sec, fractional: frac },
+            depth,
+            limits,
+        })
+    }
+    fail .InvalidAddressOrBundle { offset: 0u64 }
+}
+
+/// Parse a top-level OSC packet view with `OscLimits.default()` and zero allocations.
+@inline
+pub fn parse_packet_view(data: [u8]) -> OscPacketView fails { OscError } {
+    parse_packet_view_at_depth(data, 0u32, OscLimits.default())?
+}
+
+/// Parse a top-level OSC packet view with explicit `limits` and zero allocations.
+@inline
+pub fn parse_packet_view_with_limits(data: [u8], limits: OscLimits) -> OscPacketView fails { OscError } {
+    parse_packet_view_at_depth(data, 0u32, limits)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `OscCursor` & TCP Frame View
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation cursor for scanning one or more OSC packets from a `[u8]` slice
+/// (40 bytes).
+@derive(Copy)
+pub struct OscCursor {
+    priv data: [u8],
+    priv pos: u64,
+    priv limits: OscLimits,
+}
+
+/// Create an `OscCursor` positioned at byte `0` with `OscLimits.default()`.
+@inline(always)
+pub fn OscCursor.new(data: [u8]) -> OscCursor {
+    OscCursor { data, pos: 0u64, limits: OscLimits.default() }
+}
+
+/// Create an `OscCursor` positioned at byte `0` with explicit `limits`.
+@inline(always)
+pub fn OscCursor.with_limits(data: [u8], limits: OscLimits) -> OscCursor {
+    OscCursor { data, pos: 0u64, limits }
+}
+
+/// Current byte offset in the input buffer.
+@inline(always)
+pub fn OscCursor.pos(c: OscCursor) -> u64 {
+    c.pos
+}
+
+/// Total byte length of the underlying input buffer.
+@inline(always)
+pub fn OscCursor.len(c: OscCursor) -> u64 {
+    c.data.len()
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+pub fn OscCursor.remaining(c: OscCursor) -> u64 {
+    if c.pos >= c.data.len() { 0u64 } else { c.data.len() - c.pos }
+}
+
+/// True iff all bytes in the cursor have been consumed.
+@inline(always)
+pub fn OscCursor.is_empty(c: OscCursor) -> bool {
+    c.pos >= c.data.len()
+}
+
+/// Borrow the unread tail slice without advancing the cursor.
+@inline(always)
+pub fn OscCursor.remaining_slice(c: OscCursor) -> [u8] {
+    c.data[c.pos..c.data.len()]
+}
+
+/// Active anti-DoS limits configured on this cursor.
+@inline(always)
+pub fn OscCursor.limits(c: OscCursor) -> OscLimits {
+    c.limits
+}
+
+/// Ensure zero unread bytes remain (`TrailingBytes` otherwise).
+@inline(always)
+pub fn OscCursor.finish(c: OscCursor) fails { OscError } {
+    if c.pos < c.data.len() {
+        fail .TrailingBytes { offset: c.pos, remaining: c.data.len() - c.pos }
+    }
+}
+
+/// Parse the next UDP packet view at the cursor and advance `c.pos` past the
+/// full validated packet (including all arguments of a message, or to the end
+/// of the enclosing slice for a bundle).
+pub fn OscCursor.next_udp_packet(mut c: OscCursor) -> OscPacketView fails { OscError } {
+    let slice: [u8] = c.data[c.pos..c.data.len()]
+    let pkt: OscPacketView = parse_packet_view_at_depth(slice, 0u32, c.limits)?
+    match pkt {
+        .Message(m) => {
+            let end_rel: u64 = m.validate_end()?
+            c.pos += end_rel
+            .Message(OscMessageView {
+                data: m.data[0u64..end_rel],
+                addr_end: m.addr_end,
+                tags_start: m.tags_start,
+                tags_end: m.tags_end,
+                args_start: m.args_start,
+                limits: m.limits,
+            })
+        },
+        .Bundle(b) => {
+            validate_bundle_view(b)?
+            c.pos = c.data.len()
+            .Bundle(b)
+        },
+    }
+}
+
+/// Recursively validate a bundle view (all nested messages, arguments, and sub-bundles)
+/// with zero heap allocations.
+pub fn validate_bundle_view(b: OscBundleView) fails { OscError } {
+    let it: OscBundleIter = b.iter()
+    while true {
+        let opt_pkt: Option<OscPacketView> = it.next_packet()?
+        let .Some(pkt) = opt_pkt else { return }
+        match pkt {
+            .Message(m) => {
+                let end_pos: u64 = m.validate_end()?
+                if end_pos != m.len() {
+                    fail .TrailingBytes { offset: end_pos, remaining: m.len() - end_pos }
+                }
+            },
+            .Bundle(sub) => validate_bundle_view(sub)?,
+        }
+    }
+}
+
+/// Zero-copy view of a single OSC 1.0 TCP length-prefixed frame (32 bytes).
+@derive(Copy)
+pub struct TcpFrameView {
+    /// Exact packet payload slice (length declared by the 4-byte BE prefix).
+    pub packet_bytes: [u8],
+    /// Remaining bytes after this frame in the TCP stream slice.
+    pub remainder: [u8],
+}
+
+/// Parse one OSC 1.0 TCP length-prefixed frame (`[len: i32 BE][packet_bytes]`).
+/// Returns `.None` when a valid header is present (`len >= 1`) but fewer than
+/// `4 + len` bytes are currently buffered in `data`.
+@inline
+pub fn parse_tcp_frame(data: [u8]) -> Option<TcpFrameView> fails { OscError } {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 4u64, available: n }
+    }
+    let raw_len: u32 = std.bytes.load_u32_be(data, 0u64)
+    if raw_len == 0u32 || raw_len > MAX_OSC_I32_LEN {
+        fail .InvalidTcpLength { length: raw_len }
+    }
+    let plen: u64 = raw_len.to_u64()
+    if plen > n - 4u64 {
+        return .None
+    }
+    let frame_end: u64 = 4u64 + plen
+    .Some(TcpFrameView {
+        packet_bytes: data[4u64..frame_end],
+        remainder: data[frame_end..n],
+    })
+}
+
+/// Read the next length-prefixed TCP packet view from `OscCursor`.
+/// Returns `.None` (without advancing `c.pos`) if the frame body is incomplete.
+pub fn OscCursor.next_tcp_packet(mut c: OscCursor) -> Option<OscPacketView> fails { OscError } {
+    let slice: [u8] = c.data[c.pos..c.data.len()]
+    let frame_opt: Option<TcpFrameView> = parse_tcp_frame(slice)?
+    let .Some(frame) = frame_opt else { return .None }
+    let pkt: OscPacketView = parse_packet_view_at_depth(frame.packet_bytes, 0u32, c.limits)?
+    match pkt {
+        .Message(m) => {
+            let end_rel: u64 = m.validate_end()?
+            if end_rel != m.len() {
+                fail .TrailingBytes { offset: end_rel, remaining: m.len() - end_rel }
+            }
+        },
+        .Bundle(b) => validate_bundle_view(b)?,
+    }
+    c.pos += 4u64 + frame.packet_bytes.len()
+    .Some(pkt)
+}

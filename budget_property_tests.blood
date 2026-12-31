@@ -1,0 +1,492 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `osc_wire`.
+namespace osc_wire
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+priv fn zero_alloc_stream_roundtrip_packet(
+    raw: [u8],
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    depth: u32,
+) -> u64 fails { OscError } {
+    let view: OscPacketView = parse_packet_view_at_depth(raw, depth, OscLimits.default())?
+    match view {
+        .Message(m) => {
+            w.write_message_header_unchecked(mut out, m.addr_bytes(), m.tags_bytes())?
+            let it: OscArgIter = m.args()
+            let count: u64 = 0u64
+            while true {
+                let opt: Option<OscArgView> = it.next()?
+                let .Some(arg) = opt else { break }
+                w.write_arg_view(mut out, arg)?
+                count += 1u64
+            }
+            if it.data_pos() != m.len() {
+                fail .TrailingBytes { offset: it.data_pos(), remaining: m.len() - it.data_pos() }
+            }
+            count
+        },
+        .Bundle(b) => {
+            w.write_bundle_header(mut out, b.timetag)?
+            let it: OscBundleIter = b.iter()
+            let count: u64 = 0u64
+            while true {
+                let opt_elem: Option<[u8]> = it.next_element_bytes()?
+                let .Some(elem) = opt_elem else { break }
+                let mark: OscLengthMark = w.begin_element(mut out)?
+                count += zero_alloc_stream_roundtrip_packet(elem, mut w, mut out, depth + 1u32)?
+                let _ = w.end_element(mut out, mark)?
+            }
+            count
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_encode_and_decode_all_tags() -> u64 fails { OscError } {
+    let wire: [u8; 256] = [0u8; 256]
+    let w: SliceOscWriter = SliceOscWriter.new()
+    w.write_message_header(mut wire, "/synth/voice/1", "ifsSbhdtcrmTFNI[i[dd]s]")?
+    w.write_int(mut wire, -42i32)?
+    w.write_float(mut wire, 0.75f32)?
+    w.write_osc_string(mut wire, "sawtooth")?
+    w.write_osc_string(mut wire, "sym.vco")?
+    let blob: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    w.write_blob(mut wire, blob)?
+    w.write_long(mut wire, 9_876_543_210i64)?
+    w.write_double(mut wire, 440.25f64)?
+    w.write_time(mut wire, OscTime.new(1000u32, 2000u32))?
+    w.write_char(mut wire, 0x41u32)?
+    w.write_color(mut wire, OscColor.new(10u8, 20u8, 30u8, 255u8))?
+    w.write_midi(mut wire, OscMidiMessage.new(0u8, 0x90u8, 60u8, 127u8))?
+    // T, F, N, I take 0 bytes; [ starts array
+    w.write_int(mut wire, 7i32)?
+    w.write_double(mut wire, 1.5f64)?
+    w.write_double(mut wire, 2.5f64)?
+    w.write_osc_string(mut wire, "ok")?
+
+    let n: u64 = w.written_len()
+    let reenc: [u8; 256] = [0u8; 256]
+    let rw: SliceOscWriter = SliceOscWriter.new()
+    let events: u64 = zero_alloc_stream_roundtrip_packet(wire[0u64..n], mut rw, mut reenc, 0u32)?
+    assert rw.written_len() == n
+    assert std.bytes.eq(wire[0u64..n], reenc[0u64..n])
+    events
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_nested_bundle_roundtrip() -> u64 fails { OscError } {
+    let wire: [u8; 256] = [0u8; 256]
+    let w: SliceOscWriter = SliceOscWriter.new()
+    w.write_bundle_header(mut wire, OscTime.new(1234u32, 4321u32))?
+
+    let e1: OscLengthMark = w.begin_element(mut wire)?
+    w.write_message_header(mut wire, "/view/1", "")?
+    let _ = w.end_element(mut wire, e1)?
+
+    let e2: OscLengthMark = w.begin_element(mut wire)?
+    w.write_bundle_header(mut wire, OscTime.new(5678u32, 8765u32))?
+    let e2a: OscLengthMark = w.begin_element(mut wire)?
+    w.write_message_header(mut wire, "/osc/1/freq", "i")?
+    w.write_int(mut wire, 440i32)?
+    let _ = w.end_element(mut wire, e2a)?
+    let e2b: OscLengthMark = w.begin_element(mut wire)?
+    w.write_message_header(mut wire, "/osc/1/phase", "f")?
+    w.write_float(mut wire, -0.4f32)?
+    let _ = w.end_element(mut wire, e2b)?
+    let _ = w.end_element(mut wire, e2)?
+
+    let n: u64 = w.written_len()
+    let reenc: [u8; 256] = [0u8; 256]
+    let rw: SliceOscWriter = SliceOscWriter.new()
+    let events: u64 = zero_alloc_stream_roundtrip_packet(wire[0u64..n], mut rw, mut reenc, 0u32)?
+    assert rw.written_len() == n
+    assert std.bytes.eq(wire[0u64..n], reenc[0u64..n])
+
+    // Also validate via OscCursor
+    let cur: OscCursor = OscCursor.new(wire[0u64..n])
+    let _ = cur.next_udp_packet()?
+    cur.finish()?
+    events
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_tcp_frame_pipeline() -> u64 fails { OscError } {
+    let wire: [u8; 128] = [0u8; 128]
+    let w: SliceOscWriter = SliceOscWriter.new()
+
+    let f1: OscLengthMark = w.begin_tcp_frame(mut wire)?
+    w.write_message_header(mut wire, "/a/b", "if")?
+    w.write_int(mut wire, 100i32)?
+    w.write_float(mut wire, 0.5f32)?
+    let _ = w.end_tcp_frame(mut wire, f1)?
+
+    let f2: OscLengthMark = w.begin_tcp_frame(mut wire)?
+    w.write_bundle_header(mut wire, OscTime.immediate())?
+    let b1: OscLengthMark = w.begin_element(mut wire)?
+    w.write_message_header(mut wire, "/c", "T")?
+    let _ = w.end_element(mut wire, b1)?
+    let _ = w.end_tcp_frame(mut wire, f2)?
+
+    let total: u64 = w.written_len()
+    let cur: OscCursor = OscCursor.new(wire[0u64..total])
+    let count: u64 = 0u64
+    while !cur.is_empty() {
+        let opt: Option<OscPacketView> = cur.next_tcp_packet()?
+        if opt is .Some(_) {
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    cur.finish()?
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_address_matching() -> u64 fails { OscError } {
+    let hits: u64 = 0u64
+    if match_osc_address("/oscillator/[0-9]/{frequency,phase}", "/oscillator/4/frequency") {
+        hits += 1u64
+    }
+    if match_osc_address("/oscillator/*??baz/gain", "/oscillator/foobarbaz/gain") {
+        hits += 1u64
+    }
+    if !match_osc_address("/oscillator/[!0-9]/gain", "/oscillator/5/gain") {
+        hits += 1u64
+    }
+    if !match_osc_address("/invalid/[9-0]", "/invalid/5") {
+        hits += 1u64
+    }
+    let mv: OscMatcherView = OscMatcherView.new("/mixer/ch[1-8]/{mute,solo,gain}")?
+    if mv.match_bytes("/mixer/ch3/solo") {
+        hits += 1u64
+    }
+    if !mv.match_bytes("/mixer/ch9/solo") {
+        hits += 1u64
+    }
+    verify_address("/daw/track/1/volume")?
+    verify_address_pattern("/daw/track/*/{volume,pan}")?
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_osc_time_iso8601() -> u64 fails { OscTimeError, OscError } {
+    let t: OscTime = OscTime.from_unix(1_709_210_096i64, 500_000_000u32)?
+    let dst: [u8; 32] = [0u8; 32]
+    let n: u64 = t.format_iso8601_into(mut dst)?
+    let (s, ns): (u64, u32) = t.to_unix()?
+    assert s == 1_709_210_096u64 && ns == 500_000_000u32
+    n
+}
+
+test "budget_zero_alloc_all_tags_encode_decode" {
+    assert proof_zero_alloc_encode_and_decode_all_tags()? == 23u64
+}
+
+test "budget_zero_alloc_nested_bundle_roundtrip" {
+    assert proof_zero_alloc_nested_bundle_roundtrip()? == 2u64
+}
+
+test "budget_zero_alloc_tcp_frame_pipeline" {
+    assert proof_zero_alloc_tcp_frame_pipeline()? == 2u64
+}
+
+test "budget_zero_alloc_address_matching" {
+    assert proof_zero_alloc_address_matching()? == 6u64
+}
+
+test "budget_zero_alloc_osc_time_iso8601" {
+    assert proof_zero_alloc_osc_time_iso8601()? == 30u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests (Roundtrip, Streaming == Owned, TCP, OscTime)
+// ---------------------------------------------------------------------------
+
+priv fn tape_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        // Printable ASCII excluding NUL
+        b.push_byte((0x21u64 + t.pick(93u64)).to_u8())
+        i += 1u64
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn tape_addr(mut t: std.Tape) -> str {
+    let segs: u64 = 1u64 + t.pick(4u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let s: u64 = 0u64
+    while s < segs {
+        b.push_byte(0x2Fu8) // '/'
+        let slen: u64 = 1u64 + t.pick(8u64)
+        let k: u64 = 0u64
+        while k < slen {
+            let c: u8 = (0x61u64 + t.pick(26u64)).to_u8()
+            b.push_byte(c)
+            k += 1u64
+        }
+        s += 1u64
+    }
+    (try b.to_str()).ok() ?? "/a"
+}
+
+priv fn tape_osc_type(mut t: std.Tape, depth: u64) -> OscType {
+    let limit: u64 = if depth < 2u64 { 15u64 } else { 14u64 }
+    let kind: u64 = t.pick(limit)
+    match kind {
+        0u64 => .Int((t.pick(0x1_0000_0000u64)).to_i32()),
+        1u64 => {
+            // Avoid NaN so structural Eq holds
+            let raw: i32 = (t.pick(20000u64)).to_i32() - 10000i32
+            .Float(raw.to_f32() / 128.0f32)
+        },
+        2u64 => .String(tape_ascii_str(mut t, 16u64)),
+        3u64 => .Symbol(tape_ascii_str(mut t, 12u64)),
+        4u64 => {
+            let blen: u64 = t.pick(20u64)
+            let bv: Vec<u8> = Vec.with_capacity(blen)
+            let i: u64 = 0u64
+            while i < blen {
+                bv.push(t.pick(256u64).to_u8())
+                i += 1u64
+            }
+            .Blob(move bv)
+        },
+        5u64 => .Time(OscTime.new(t.pick(0x1_0000_0000u64).to_u32(), t.pick(0x1_0000_0000u64).to_u32())),
+        6u64 => {
+            let hi: u64 = t.pick(0x1_0000_0000u64)
+            let lo: u64 = t.pick(0x1_0000_0000u64)
+            .Long(((hi << 32u64) | lo).to_i64())
+        },
+        7u64 => {
+            let raw: i64 = (t.pick(1_000_000u64)).to_i64() - 500_000i64
+            .Double(raw.to_f64() / 1024.0f64)
+        },
+        8u64 => {
+            // Valid Unicode scalar (ASCII or BMP non-surrogate or astral)
+            let cp: u32 = if t.pick(2u64) == 0u64 {
+                (0x20u64 + t.pick(95u64)).to_u32()
+            } else {
+                (0x1F300u64 + t.pick(256u64)).to_u32()
+            }
+            .Char(cp)
+        },
+        9u64 => .Color(OscColor.new(
+            t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(),
+        )),
+        10u64 => .Midi(OscMidiMessage.new(
+            t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(),
+        )),
+        11u64 => .Bool(t.pick(2u64) == 1u64),
+        12u64 => .Nil,
+        13u64 => .Inf,
+        _ => {
+            let alen: u64 = t.pick(5u64)
+            let content: Vec<OscType> = Vec.with_capacity(alen)
+            let i: u64 = 0u64
+            while i < alen {
+                content.push(tape_osc_type(mut t, depth + 1u64))
+                i += 1u64
+            }
+            .Array(OscArray.new(move content))
+        },
+    }
+}
+
+priv fn tape_message(mut t: std.Tape) -> OscMessage {
+    let addr: str = tape_addr(mut t)
+    let argc: u64 = t.pick(8u64)
+    let args: Vec<OscType> = Vec.with_capacity(argc)
+    let i: u64 = 0u64
+    while i < argc {
+        args.push(tape_osc_type(mut t, 0u64))
+        i += 1u64
+    }
+    OscMessage.new(move addr, move args)
+}
+
+priv fn tape_packet(mut t: std.Tape, depth: u64) -> OscPacket {
+    if depth >= 2u64 || t.pick(3u64) != 0u64 {
+        .Message(tape_message(mut t))
+    } else {
+        let tt: OscTime = OscTime.new(t.pick(0x1_0000_0000u64).to_u32(), t.pick(0x1_0000_0000u64).to_u32())
+        let count: u64 = t.pick(4u64)
+        let content: Vec<OscPacket> = Vec.with_capacity(count)
+        let i: u64 = 0u64
+        while i < count {
+            content.push(tape_packet(mut t, depth + 1u64))
+            i += 1u64
+        }
+        .Bundle(OscBundle.new(tt, move content))
+    }
+}
+
+test "property_message_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pkt: OscPacket = .Message(tape_message(mut t))
+    let raw: Vec<u8> = encode(pkt)?
+    assert (raw.len() & 3u64) == 0u64
+    let decoded: OscPacket = decode_udp_exact(raw.view_of())?
+    assert decoded == pkt
+}
+
+test "property_nested_bundle_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pkt: OscPacket = tape_packet(mut t, 0u64)
+    let raw: Vec<u8> = encode(pkt)?
+    assert (raw.len() & 3u64) == 0u64
+    let decoded: OscPacket = decode_udp_exact(raw.view_of())?
+    assert decoded == pkt
+}
+
+test "property_streaming_view_equals_owned_dom" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pkt: OscPacket = tape_packet(mut t, 0u64)
+    let raw: Vec<u8> = encode(pkt)?
+
+    // Re-encode via zero-alloc streaming path into fixed buffer and verify byte-exact equality
+    let out: [u8; 4096] = [0u8; 4096]
+    let w: SliceOscWriter = SliceOscWriter.new()
+    let _ = zero_alloc_stream_roundtrip_packet(raw.view_of(), mut w, mut out, 0u32)?
+    assert w.written_len() == raw.len()
+    assert std.bytes.eq(out[0u64..w.written_len()], raw.view_of())
+
+    // Also verify SliceOscWriter.write_packet produces identical bytes
+    let out2: [u8; 4096] = [0u8; 4096]
+    let n2: u64 = encode_packet_into_slice(pkt, mut out2)?
+    assert n2 == raw.len()
+    assert std.bytes.eq(out2[0u64..n2], raw.view_of())
+}
+
+test "property_tcp_multi_packet_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(5u64)
+    let orig: Vec<OscPacket> = Vec.with_capacity(count)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        let pkt: OscPacket = tape_packet(mut t, 0u64)
+        let _ = encode_into_tcp(pkt, mut stream)?
+        orig.push(move pkt)
+        i += 1u64
+    }
+    let (tail, decoded): ([u8], Vec<OscPacket>) = decode_tcp_vec(stream.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == orig
+}
+
+test "property_osc_time_unix_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let unix_secs: i64 = t.pick(2_085_978_495u64).to_i64()
+    let nanos: u32 = t.pick(1_000_000_000u64).to_u32()
+    let ot: OscTime = OscTime.from_unix(unix_secs, nanos)?
+    let (rs, rns): (u64, u32) = ot.to_unix()?
+    // Check total nanosecond deviation <= 1 ns (handles 999_999_999 rounding up to next sec)
+    let orig_total: u64 = unix_secs.to_u64() * 1_000_000_000u64 + nanos.to_u64()
+    let back_total: u64 = rs * 1_000_000_000u64 + rns.to_u64()
+    let diff: u64 = if back_total >= orig_total { back_total - orig_total } else { orig_total - back_total }
+    assert diff <= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (Arbitrary Bytes, Mutated Packets, Address Fuzz)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_wire_decode_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let palette: [u8; 24] = [
+        0x00u8, 0x2Fu8, 0x23u8, 0x2Cu8, 0x62u8, 0x75u8, 0x6Eu8, 0x64u8,
+        0x6Cu8, 0x65u8, 0x69u8, 0x66u8, 0x73u8, 0x53u8, 0x68u8, 0x74u8,
+        0x63u8, 0x72u8, 0x6Du8, 0x54u8, 0x46u8, 0x5Bu8, 0x5Du8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(3u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            palette[t.pick(24u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let _ = try decode_udp(sl)
+    let _ = try decode_udp_exact(sl)
+    let _ = try decode_tcp(sl)
+    let _ = try decode_tcp_vec(sl)
+    let cur: OscCursor = OscCursor.new(sl)
+    let _ = try cur.next_udp_packet()
+    assert sl.len() == len
+}
+
+test "fuzz_mutated_and_truncated_valid_packets_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pkt: OscPacket = tape_packet(mut t, 0u64)
+    let raw: Vec<u8> = encode(pkt)?
+    let n: u64 = raw.len()
+    if n > 0u64 {
+        let flips: u64 = 1u64 + t.pick(4u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let idx: u64 = t.pick(n)
+            raw[idx] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut: u64 = t.pick(n + 1u64)
+        let sl: [u8] = raw.view_of()[0u64..cut]
+        let r_owned: Result<OscPacket, OscError> = try decode_udp_exact(sl)
+        let cur: OscCursor = OscCursor.new(sl)
+        let r_cur: Result<(), OscError> = try {
+            let _ = cur.next_udp_packet()?
+            cur.finish()?
+        }
+        // Invariant: exact owned decode and exact streaming cursor validation must agree!
+        assert r_owned.is_ok() == r_cur.is_ok()
+    }
+}
+
+test "fuzz_address_pattern_and_matcher_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8; 20] = [
+        0x2Fu8, 0x61u8, 0x62u8, 0x63u8, 0x30u8, 0x39u8, 0x2Au8, 0x3Fu8,
+        0x5Bu8, 0x5Du8, 0x7Bu8, 0x7Du8, 0x2Cu8, 0x21u8, 0x2Du8, 0x20u8,
+        0x23u8, 0x00u8, 0x7Fu8, 0xFFu8,
+    ]
+    let plen: u64 = t.pick(32u64)
+    let alen: u64 = t.pick(32u64)
+    let pat: Vec<u8> = Vec.with_capacity(plen)
+    let addr: Vec<u8> = Vec.with_capacity(alen)
+    let i: u64 = 0u64
+    while i < plen {
+        pat.push(alpha[t.pick(20u64)])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < alen {
+        addr.push(alpha[t.pick(20u64)])
+        j += 1u64
+    }
+    let _ = try verify_address_pattern(pat.view_of())
+    let _ = try verify_address(addr.view_of())
+    let matched: bool = match_osc_address(pat.view_of(), addr.view_of())
+    // If match succeeded, both pattern and address MUST be valid!
+    if matched {
+        verify_address_pattern(pat.view_of())?
+        verify_address(addr.view_of())?
+    }
+}

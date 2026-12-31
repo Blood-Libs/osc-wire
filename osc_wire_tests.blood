@@ -1,0 +1,1328 @@
+/// Comprehensive unit and upstream parity test suite for `osc_wire`, porting
+/// 100% of `rosc 0.11.4` (`decode_encode_test.rs`, `types_test.rs`,
+/// `address_test.rs`, `decoder_bench.rs`) plus OSC 1.0/1.1 extensions,
+/// strict padding, anti-DoS limits, and TCP framing edge cases.
+namespace osc_wire
+
+// ---------------------------------------------------------------------------
+// Test Helpers (Hex Decoder & Golden Vectors from `rosc 0.11.4`)
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        b - 0x61u8 + 10u8
+    } else {
+        b - 0x41u8 + 10u8
+    }
+}
+
+priv fn from_hex(hex: str) -> Vec<u8> {
+    let n: u64 = hex.len()
+    assert (n & 1u64) == 0u64
+    let out: Vec<u8> = Vec.with_capacity(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let hi: u8 = hex_nibble(hex.byte(i))
+        let lo: u8 = hex_nibble(hex.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv const GOLDEN_MESSAGE_WO_ARGS: str = "2f736f6d652f6164647200002c000000"
+
+priv const GOLDEN_MESSAGE_WITH_ALL_TYPES: str = "2f616e6f746865722f616464726573732f3100002c69686664737362746346544e496d725b695b64645d735d0000000000000004000000000000002a40490fda400921fb54442eea54686973206973206120737472696e672e00000054686973206973206120737472696e6720746f6f2e00000000000003010203000000007b000001c80000006304292a81ffc02a0d0000002a3ff3ae147ae147ae4009ae147ae147ae59617900"
+
+priv const GOLDEN_EMPTY_BUNDLE: str = "2362756e646c65000000000400000002"
+
+priv const GOLDEN_BUNDLE: str = "2362756e646c6500000004d2000010e10000000c2f766965772f31002c000000000000202f6d697865722f6368616e6e656c2f312f616d70000000002c6600003f666666000000442362756e646c65000000162e0000223d000000142f6f73632f312f66726571002c690000000001b8000000182f6f73632f312f7068617365000000002c660000becccccd"
+
+priv fn make_all_types_packet() -> OscPacket {
+    let inner_doubles: Vec<OscType> = Vec.new()
+    inner_doubles.push(.Double(1.23f64))
+    inner_doubles.push(.Double(3.21f64))
+
+    let outer_arr: Vec<OscType> = Vec.new()
+    outer_arr.push(.Int(42i32))
+    outer_arr.push(.Array(OscArray.new(move inner_doubles)))
+    outer_arr.push(.String("Yay"))
+
+    let blob: Vec<u8> = Vec.new()
+    blob.push(1u8)
+    blob.push(2u8)
+    blob.push(3u8)
+
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Int(4i32))
+    args.push(.Long(42i64))
+    args.push(.Float(3.1415926f32))
+    args.push(.Double(3.14159265359f64))
+    args.push(.String("This is a string."))
+    args.push(.String("This is a string too."))
+    args.push(.Blob(move blob))
+    args.push(.Time(OscTime.new(123u32, 456u32)))
+    args.push(.Char(0x63u32)) // 'c'
+    args.push(.Bool(false))
+    args.push(.Bool(true))
+    args.push(.Nil)
+    args.push(.Inf)
+    args.push(.Midi(OscMidiMessage.new(4u8, 41u8, 42u8, 129u8)))
+    args.push(.Color(OscColor.new(255u8, 192u8, 42u8, 13u8)))
+    args.push(.Array(OscArray.new(move outer_arr)))
+
+    .Message(OscMessage.new("/another/address/1", move args))
+}
+
+priv fn make_golden_bundle_packet() -> OscPacket {
+    let amp_args: Vec<OscType> = Vec.new()
+    amp_args.push(.Float(0.9f32))
+
+    let freq_args: Vec<OscType> = Vec.new()
+    freq_args.push(.Int(440i32))
+
+    let phase_args: Vec<OscType> = Vec.new()
+    phase_args.push(.Float(-0.4f32))
+
+    let inner_content: Vec<OscPacket> = Vec.new()
+    inner_content.push(.Message(OscMessage.new("/osc/1/freq", move freq_args)))
+    inner_content.push(.Message(OscMessage.new("/osc/1/phase", move phase_args)))
+
+    let content: Vec<OscPacket> = Vec.new()
+    content.push(.Message(OscMessage.empty("/view/1")))
+    content.push(.Message(OscMessage.new("/mixer/channel/1/amp", move amp_args)))
+    content.push(.Bundle(OscBundle.new(OscTime.new(5678u32, 8765u32), move inner_content)))
+
+    .Bundle(OscBundle.new(OscTime.new(1234u32, 4321u32), move content))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Ported `rosc/tests/decode_encode_test.rs` (Exact Golden Hex Parity)
+// ---------------------------------------------------------------------------
+
+test "rosc_golden_message_without_args_udp" {
+    let pkt: OscPacket = .Message(OscMessage.empty("/some/addr"))
+    let bytes: Vec<u8> = encode(pkt)?
+    assert bytes == from_hex(GOLDEN_MESSAGE_WO_ARGS)
+
+    let (tail, decoded): ([u8], OscPacket) = decode_udp(bytes.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == pkt
+}
+
+test "rosc_golden_message_without_args_tcp" {
+    let pkt: OscPacket = .Message(OscMessage.empty("/some/addr"))
+    let bytes: Vec<u8> = encode_tcp(pkt)?
+    let golden: Vec<u8> = from_hex(GOLDEN_MESSAGE_WO_ARGS)
+    assert bytes.len() == golden.len() + 4u64
+    assert std.bytes.load_u32_be(bytes.view_of(), 0u64) == golden.len().to_u32()
+    assert std.bytes.eq(bytes.view_of()[4u64..bytes.len()], golden.view_of())
+
+    let (tail, decoded): ([u8], Option<OscPacket>) = decode_tcp(bytes.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == .Some(pkt)
+}
+
+test "rosc_golden_message_with_all_types_udp" {
+    let pkt: OscPacket = make_all_types_packet()
+    let bytes: Vec<u8> = encode(pkt)?
+    assert bytes == from_hex(GOLDEN_MESSAGE_WITH_ALL_TYPES)
+
+    let (tail, decoded): ([u8], OscPacket) = decode_udp(bytes.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == pkt
+}
+
+test "rosc_golden_message_with_all_types_tcp" {
+    let pkt: OscPacket = make_all_types_packet()
+    let bytes: Vec<u8> = encode_tcp(pkt)?
+    let golden: Vec<u8> = from_hex(GOLDEN_MESSAGE_WITH_ALL_TYPES)
+    assert bytes.len() == golden.len() + 4u64
+    assert std.bytes.load_u32_be(bytes.view_of(), 0u64) == golden.len().to_u32()
+    assert std.bytes.eq(bytes.view_of()[4u64..bytes.len()], golden.view_of())
+
+    let (tail, decoded): ([u8], Option<OscPacket>) = decode_tcp(bytes.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == .Some(pkt)
+}
+
+test "rosc_golden_empty_bundle" {
+    let pkt: OscPacket = .Bundle(OscBundle.new(OscTime.new(4u32, 2u32), Vec.new()))
+    let bytes: Vec<u8> = encode(pkt)?
+    assert bytes == from_hex(GOLDEN_EMPTY_BUNDLE)
+
+    let (tail, decoded): ([u8], OscPacket) = decode_udp(bytes.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == pkt
+}
+
+test "rosc_golden_nested_bundle_udp_and_encode_into" {
+    let pkt: OscPacket = make_golden_bundle_packet()
+    let bytes: Vec<u8> = encode(pkt)?
+    assert bytes.len() == 140u64
+    assert bytes == from_hex(GOLDEN_BUNDLE)
+
+    let (tail, decoded): ([u8], OscPacket) = decode_udp(bytes.view_of())?
+    assert tail.len() == 0u64
+    assert decoded == pkt
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = encode_into(pkt, mut buf)?
+    assert n == 140u64
+    assert std.bytes.eq(buf.view_of(), bytes.view_of())
+
+    let stack_out: [u8; 256] = [0u8; 256]
+    let sn: u64 = encode_packet_into_slice(pkt, mut stack_out)?
+    assert sn == 140u64
+    assert std.bytes.eq(stack_out[0u64..sn], bytes.view_of())
+}
+
+test "rosc_four_byte_aligned_blob_and_string" {
+    let b1: Vec<u8> = Vec.new()
+    b1.push(1u8)
+    b1.push(2u8)
+    b1.push(3u8)
+    b1.push(4u8)
+    let a1: Vec<OscType> = Vec.new()
+    a1.push(.Blob(move b1))
+    let m1: OscPacket = .Message(OscMessage.new("/view/1", move a1))
+    let enc1: Vec<u8> = encode(m1)?
+    let (t1, dec1): ([u8], OscPacket) = decode_udp(enc1.view_of())?
+    assert t1.len() == 0u64
+    assert dec1 == m1
+
+    let b2: Vec<u8> = Vec.new()
+    b2.push(1u8)
+    b2.push(2u8)
+    b2.push(3u8)
+    b2.push(4u8)
+    let a2: Vec<OscType> = Vec.new()
+    a2.push(.Blob(move b2))
+    let m2: OscPacket = .Message(OscMessage.new("/view/12", move a2))
+    let enc2: Vec<u8> = encode(m2)?
+    let (t2, dec2): ([u8], OscPacket) = decode_udp(enc2.view_of())?
+    assert t2.len() == 0u64
+    assert dec2 == m2
+}
+
+test "rosc_lemur_decoder_bench_wire_vector" {
+    // Raw 72-byte bundle captured in `rosc/benches/decoder_bench.rs`
+    let raw: [u8; 72] = [
+        35u8, 98u8, 117u8, 110u8, 100u8, 108u8, 101u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 52u8,
+        47u8, 79u8, 83u8, 67u8, 73u8, 76u8, 76u8, 65u8,
+        84u8, 79u8, 82u8, 83u8, 47u8, 79u8, 83u8, 67u8,
+        50u8, 47u8, 65u8, 68u8, 83u8, 82u8, 47u8, 122u8,
+        0u8, 0u8, 0u8, 0u8,
+        44u8, 102u8, 102u8, 102u8, 102u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let pkt: OscPacket = decode_udp_exact(raw)?
+    let .Bundle(b) = pkt else { assert false; return }
+    assert b.timetag.is_immediate()
+    assert b.content.len() == 1u64
+    let .Message(m) = b.content[0u64] else { assert false; return }
+    assert m.addr == "/OSCILLATORS/OSC2/ADSR/z"
+    assert m.args.len() == 4u64
+    assert m.args[0u64] == .Float(0.0f32)
+    assert m.args[3u64] == .Float(0.0f32)
+    let reenc: Vec<u8> = encode(.Bundle(move b))?
+    assert std.bytes.eq(reenc.view_of(), raw)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Ported `rosc/tests/types_test.rs` (OscTime, Conversions, Display)
+// ---------------------------------------------------------------------------
+
+test "osc_time_unix_epoch_and_nanosecond_roundtrip" {
+    let t0: OscTime = OscTime.from_unix(0i64, 0u32)?
+    assert t0 == OscTime.new(2_208_988_800u32, 0u32)
+    let (s0, ns0): (u64, u32) = t0.to_unix()?
+    assert s0 == 0u64 && ns0 == 0u32
+
+    // Sweep 0..1000 ns at UNIX_EPOCH and at a modern timestamp (tolerance <= 1 ns)
+    let bases: [i64; 2] = [0i64, 1_767_189_600i64]
+    let bi: u64 = 0u64
+    while bi < 2u64 {
+        let base_s: i64 = bases[bi]
+        let ns: u32 = 0u32
+        while ns < 1000u32 {
+            let ot: OscTime = OscTime.from_unix(base_s, ns)?
+            let (rs, rns): (u64, u32) = ot.to_unix()?
+            assert rs == base_s.to_u64()
+            let diff: u32 = if rns >= ns { rns - ns } else { ns - rns }
+            assert diff <= 1u32
+            ns += 1u32
+        }
+        bi += 1u64
+    }
+}
+
+test "osc_time_rejects_before_unix_epoch_and_overflow" {
+    assert (try OscTime.from_unix(-1i64, 0u32)) == .Err(.BeforeUnixEpoch)
+    assert (try OscTime.from_unix(0i64, 1_000_000_000u32)) == .Err(.InvalidNanos { nanos: 1_000_000_000u32 })
+    // NTP 32-bit max seconds is 4_294_967_295 -> max unix_secs = 2_085_978_495
+    let max_ok: OscTime = OscTime.from_unix(2_085_978_495i64, 0u32)?
+    assert max_ok.seconds == 0xFFFF_FFFFu32
+    assert (try OscTime.from_unix(2_085_978_496i64, 0u32)) == .Err(.Overflow)
+    assert (try OscTime.new(0u32, 1u32).to_unix()) == .Err(.BeforeUnixEpoch)
+}
+
+test "osc_time_sweep_to_unix_and_back_within_tolerance" {
+    let secs: [u32; 6] = [
+        2_208_988_800u32,
+        2_208_988_801u32,
+        2_208_988_802u32,
+        2_208_988_803u32,
+        0xFFFF_FFFEu32,
+        0xFFFF_FFFFu32,
+    ]
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let s: u32 = secs[si]
+        let frac: u32 = 0u32
+        while frac < 100u32 {
+            let orig: OscTime = OscTime.new(s, frac)
+            let (us, uns): (u64, u32) = orig.to_unix()?
+            let back: OscTime = OscTime.from_unix(us.to_i64(), uns)?
+            assert back.seconds == orig.seconds
+            let diff: i64 = back.fractional.to_i64() - orig.fractional.to_i64()
+            let abs_diff: i64 = if diff < 0i64 { 0i64 - diff } else { diff }
+            // 5 ns tolerance in fractional units is ~21
+            assert abs_diff <= 21i64
+            frac += 1u32
+        }
+        si += 1u64
+    }
+    // Check u32.MAX fractional carry into next second
+    let near_carry: OscTime = OscTime.new(2_208_988_800u32, 0xFFFF_FFFFu32)
+    let (cs, cns): (u64, u32) = near_carry.to_unix()?
+    assert cs == 1u64 && cns == 0u32
+}
+
+test "osc_time_iso8601_and_u64_pack" {
+    let epoch: OscTime = OscTime.from_unix(0i64, 0u32)?
+    assert epoch.to_iso8601_str() == "1970-01-01T00:00:00.000000000Z"
+
+    // 2024-02-29T12:34:56.123456789Z = 1709210096 Unix seconds
+    let leap: OscTime = OscTime.from_unix(1_709_210_096i64, 123_456_789u32)?
+    let iso: str = leap.to_iso8601_str()
+    assert iso.starts_with("2024-02-29T12:34:56.12345678")
+    assert iso.ends_with("Z")
+
+    let packed: u64 = leap.to_u64()
+    assert OscTime.from_u64(packed) == leap
+    assert OscTime.immediate().is_immediate()
+    assert !epoch.is_immediate()
+}
+
+test "rosc_display_all_osc_types_and_packets" {
+    assert format_osc_type(.Int(123i32)) == "(i) 123"
+    assert format_osc_type(.String("abc")) == "(s) abc"
+    assert format_osc_type(.Symbol("sym")) == "(S) sym"
+
+    let blob_empty: Vec<u8> = Vec.new()
+    assert format_osc_type(.Blob(move blob_empty)) == "(b)"
+
+    let blob: Vec<u8> = Vec.new()
+    blob.push(0u8)
+    blob.push(1u8)
+    blob.push(2u8)
+    blob.push(255u8)
+    assert format_osc_type(.Blob(move blob)) == "(b) 0x000102FF"
+
+    let epoch: OscTime = OscTime.from_unix(0i64, 0u32)?
+    assert format_osc_type(.Time(epoch)) == "(t) 1970-01-01T00:00:00.000000000Z"
+    assert format_osc_type(.Long(123i64)) == "(h) 123"
+    assert format_osc_type(.Char(0x61u32)) == "(c) a"
+    assert format_osc_type(.Color(OscColor.new(255u8, 127u8, 63u8, 255u8))) == "(r) {255,127,63,255}"
+    assert format_osc_type(.Midi(OscMidiMessage.new(3u8, 0xF0u8, 0x12u8, 0x34u8))) == "(m) {port:3, status:0xF0, data:0x1234}"
+    assert format_osc_type(.Bool(true)) == "(T)"
+    assert format_osc_type(.Bool(false)) == "(F)"
+    assert format_osc_type(.Nil) == "(N)"
+    assert format_osc_type(.Inf) == "(I)"
+
+    let arr_items: Vec<OscType> = Vec.new()
+    arr_items.push(.Int(123i32))
+    arr_items.push(.String("abc"))
+    assert format_osc_type(.Array(OscArray.new(move arr_items))) == "[(i) 123,(s) abc]"
+
+    let m_args: Vec<OscType> = Vec.new()
+    m_args.push(.Int(440i32))
+    m_args.push(.Bool(true))
+    let msg: OscMessage = OscMessage.new("/oscillator/1/frequency", move m_args)
+    assert format_osc_message(msg) == "/oscillator/1/frequency, (i) 440, (T)"
+
+    let inner_args: Vec<OscType> = Vec.new()
+    inner_args.push(.Bool(false))
+    let inner_content: Vec<OscPacket> = Vec.new()
+    inner_content.push(.Message(OscMessage.new("/osc/3/mute", move inner_args)))
+    let b_content: Vec<OscPacket> = Vec.new()
+    b_content.push(.Message(move msg))
+    b_content.push(.Bundle(OscBundle.new(epoch, move inner_content)))
+    let pkt: OscPacket = .Bundle(OscBundle.new(epoch, move b_content))
+    assert format_osc_packet(pkt)
+        == "#bundle 1970-01-01T00:00:00.000000000Z { /oscillator/1/frequency, (i) 440, (T); #bundle 1970-01-01T00:00:00.000000000Z { /osc/3/mute, (F) } }"
+}
+
+test "osc_type_extractors_and_bit_helpers" {
+    assert OscType.Int(7i32).as_int() == .Some(7i32)
+    assert OscType.Int(7i32).as_long() == .None
+    assert OscType.Float(1.5f32).as_float() == .Some(1.5f32)
+    assert OscType.Long(-99i64).as_long() == .Some(-99i64)
+    assert OscType.Double(2.5f64).as_double() == .Some(2.5f64)
+    assert OscType.Time(OscTime.immediate()).as_time() == .Some(OscTime.immediate())
+    assert OscType.Char(0x41u32).as_char() == .Some(0x41u32)
+    assert OscType.Bool(true).as_bool() == .Some(true)
+    assert OscType.Nil.is_nil()
+    assert OscType.Inf.is_inf()
+
+    let col: OscColor = OscColor.new(0x12u8, 0x34u8, 0x56u8, 0x78u8)
+    assert OscColor.from_u32(col.to_u32()) == col
+    assert OscType.Color(col).as_color() == .Some(col)
+
+    let midi: OscMidiMessage = OscMidiMessage.new(1u8, 0x90u8, 60u8, 100u8)
+    assert OscMidiMessage.from_u32(midi.to_u32()) == midi
+    assert OscType.Midi(midi).as_midi() == .Some(midi)
+
+    assert pad(0u64) == 0u64
+    assert pad(1u64) == 4u64
+    assert pad(4u64) == 4u64
+    assert pad(10u64) == 12u64
+    assert padded_string_len(0u64) == 4u64
+    assert padded_string_len(3u64) == 4u64
+    assert padded_string_len(4u64) == 8u64
+    assert padded_blob_len(0u64) == 0u64
+    assert padded_blob_len(1u64) == 4u64
+    assert padded_blob_len(4u64) == 4u64
+    assert padded_blob_len(5u64) == 8u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ported `rosc/tests/address_test.rs` (100% Full Parity + Extras)
+// ---------------------------------------------------------------------------
+
+test "rosc_address_matcher_literals_and_choices" {
+    let m1: OscMatcher = OscMatcher.new("/oscillator/1/frequency")?
+    assert m1.match_address(OscAddress.new("/oscillator/1/frequency")?)
+    assert !m1.match_address(OscAddress.new("/oscillator/1/phase")?)
+    assert !m1.match_address(OscAddress.new("/oscillator/1/frequencyfoo")?)
+    assert !m1.match_address(OscAddress.new("/prefix/oscillator/1/frequency")?)
+
+    let m2: OscMatcher = OscMatcher.new("/foo{bar,baz}")?
+    assert m2.match_bytes("/foobar")
+    assert m2.match_bytes("/foobaz")
+    assert !m2.match_bytes("/fooqux")
+
+    let m3: OscMatcher = OscMatcher.new("/foo{bar,baz,tron}")?
+    assert m3.match_bytes("/footron")
+    assert !m3.match_bytes("/foo")
+}
+
+test "rosc_address_matcher_character_classes" {
+    let m1: OscMatcher = OscMatcher.new("/oscillator/[0-9]")?
+    assert m1.match_bytes("/oscillator/0")
+    assert m1.match_bytes("/oscillator/6")
+    assert m1.match_bytes("/oscillator/9")
+    assert !m1.match_bytes("/oscillator/a")
+
+    // Inverted order must fail
+    assert (try OscMatcher.new("/oscillator/[9-0]")).is_err()
+
+    // Multiple ranges
+    let m2: OscMatcher = OscMatcher.new("/oscillator/[a-zA-Z0-9]")?
+    assert m2.match_bytes("/oscillator/0")
+    assert m2.match_bytes("/oscillator/a")
+    assert m2.match_bytes("/oscillator/A")
+    assert !m2.match_bytes("/oscillator/_")
+
+    // Negated range
+    let m3: OscMatcher = OscMatcher.new("/oscillator/[!0-9]")?
+    assert !m3.match_bytes("/oscillator/1")
+    assert m3.match_bytes("/oscillator/a")
+
+    // Extra exclamation points ignored (`rosc` parity)
+    let m4: OscMatcher = OscMatcher.new("/oscillator/[!0-9!a-z!]")?
+    assert m4.match_bytes("/oscillator/A")
+    assert !m4.match_bytes("/oscillator/5")
+    assert !m4.match_bytes("/oscillator/m")
+
+    // Trailing dash literal
+    let m5: OscMatcher = OscMatcher.new("/oscillator/[abcd-]")?
+    assert m5.match_bytes("/oscillator/a")
+    assert m5.match_bytes("/oscillator/-")
+    assert !m5.match_bytes("/oscillator/e")
+
+    // Duplicate ranges
+    let m6: OscMatcher = OscMatcher.new("/[a-za-za-z]")?
+    assert m6.match_bytes("/a")
+}
+
+test "rosc_address_matcher_single_wildcards" {
+    let m1: OscMatcher = OscMatcher.new("/oscillator/?/frequency")?
+    assert m1.match_bytes("/oscillator/1/frequency")
+    assert m1.match_bytes("/oscillator/F/frequency")
+    assert !m1.match_bytes("/oscillator/10/frequency")
+
+    let m2: OscMatcher = OscMatcher.new("/oscillator/??/frequency")?
+    assert m2.match_bytes("/oscillator/10/frequency")
+    assert !m2.match_bytes("/oscillator/1/frequency")
+
+    let m3: OscMatcher = OscMatcher.new("/oscillator/prefixed?postfixed/frequency")?
+    assert m3.match_bytes("/oscillator/prefixed1postfixed/frequency")
+    assert !m3.match_bytes("/oscillator/prefixedpostfixed/frequency")
+
+    // Single wildcard matches all 84 legal printable characters from `address_test.rs`
+    let legal: str = "!\"$%&'()+-.0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~"
+    let qm: OscMatcherView = OscMatcherView.new("/?")?
+    let buf: [u8; 2] = [0x2Fu8, 0u8]
+    let i: u64 = 0u64
+    while i < legal.len() {
+        buf[1u64] = legal.byte(i)
+        assert qm.match_bytes(buf)
+        i += 1u64
+    }
+}
+
+test "rosc_address_matcher_star_wildcards_and_mixes" {
+    let m1: OscMatcher = OscMatcher.new("/oscillator/*/frequency")?
+    assert m1.match_bytes("/oscillator/anything123/frequency")
+    assert m1.match_bytes("/oscillator/!\"$%&'()+-.0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~/frequency")
+    assert !m1.match_bytes("/oscillator/extra/part/frequency")
+
+    // Greediness
+    let m2: OscMatcher = OscMatcher.new("/oscillator/*bar/frequency")?
+    assert m2.match_bytes("/oscillator/foobar/frequency")
+    assert m2.match_bytes("/oscillator/foobarbar/frequency")
+    assert m2.match_bytes("/oscillator/bar/frequency")
+
+    // Minimum length 2 via *??
+    let m3: OscMatcher = OscMatcher.new("/oscillator/*??/frequency")?
+    assert m3.match_bytes("/oscillator/foobar/frequency")
+    assert !m3.match_bytes("/oscillator/f/frequency")
+
+    // Minimum length 2 + suffix
+    let m4: OscMatcher = OscMatcher.new("/oscillator/*??baz/frequency")?
+    assert m4.match_bytes("/oscillator/foobarbaz/frequency")
+    assert !m4.match_bytes("/oscillator/fbaz/frequency")
+
+    // Mix with character class
+    let m5: OscMatcher = OscMatcher.new("/oscillator/*[a-d]/frequency")?
+    assert m5.match_bytes("/oscillator/a/frequency")
+    assert m5.match_bytes("/oscillator/fooa/frequency")
+    assert !m5.match_bytes("/oscillator/foox/frequency")
+
+    // Mix with choice
+    let m6: OscMatcher = OscMatcher.new("/oscillator/*{bar,baz}/frequency")?
+    assert m6.match_bytes("/oscillator/foobar/frequency")
+    assert m6.match_bytes("/oscillator/baz/frequency")
+    assert !m6.match_bytes("/oscillator/something/frequency")
+
+    // Wildcard as last part
+    let m7: OscMatcher = OscMatcher.new("/oscillator/*")?
+    assert m7.match_bytes("/oscillator/foobar")
+    assert !m7.match_bytes("/oscillator/foobar/frequency")
+
+    let m8: OscMatcher = OscMatcher.new("/oscillator/*bar")?
+    assert m8.match_bytes("/oscillator/foobar")
+
+    // All legal literal characters in pattern and address
+    let all_lit: str = "/!\"$%&'()+-.0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~"
+    assert match_osc_address_str(all_lit, all_lit)
+}
+
+test "rosc_verify_address_and_pattern_grammar" {
+    verify_address_str("/test")?
+    verify_address_str("/oscillator/1/frequency")?
+    verify_address_str("/!\"$%&'()+-.0123456789:;<=>@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~/foo")?
+
+    assert (try verify_address_str("test")).is_err()
+    assert (try verify_address_str("/test/")).is_err()
+    assert (try verify_address_str("/test*")).is_err()
+    assert (try verify_address_str("/test?")).is_err()
+    assert (try verify_address_str("/test{foo,bar}")).is_err()
+    assert (try verify_address_str("/test[a-z]")).is_err()
+    assert (try verify_address_str("")).is_err()
+    assert (try verify_address_str("/")).is_err()
+    assert (try verify_address_str("//a")).is_err()
+
+    verify_address_pattern_str("/test")?
+    verify_address_pattern_str("/oscillator/1/frequency")?
+    verify_address_pattern_str("/test*")?
+    verify_address_pattern_str("/test?")?
+    verify_address_pattern_str("/test{foo,bar}")?
+    verify_address_pattern_str("/test[a-z]")?
+    verify_address_pattern_str("/test[a-defgh]")?
+    verify_address_pattern_str("/test[a-defg-z]")?
+    verify_address_pattern_str("/test[a-za-z]")?
+    verify_address_pattern_str("/test[a-z]*??/{foo,bar,baz}[!a-z0-9]/*")?
+    verify_address_pattern_str("/test{foo}")?
+
+    assert (try verify_address_pattern_str("test")).is_err()
+    assert (try verify_address_pattern_str("/test/")).is_err()
+    assert (try verify_address_pattern_str("/{asd,}/")).is_err()
+    assert (try verify_address_pattern_str("/{asd,}")).is_err()
+    assert (try verify_address_pattern_str("/[a-b*]/")).is_err()
+    assert (try verify_address_pattern_str("/[a-b*]")).is_err()
+    assert (try verify_address_pattern_str("/[b-a]")).is_err()
+    assert (try verify_address_pattern_str("/[a-a]")).is_err()
+    assert (try verify_address_pattern_str("")).is_err()
+    assert (try verify_address_pattern_str("//empty/part")).is_err()
+    assert (try verify_address_pattern_str("/[a-/foo")).is_err()
+    assert (try verify_address_pattern_str("/[a-")).is_err()
+    assert (try verify_address_pattern_str("/[]")).is_err()
+    assert (try verify_address_pattern_str("/[!]")).is_err()
+    assert (try verify_address_pattern_str("/{foo,bar/foo")).is_err()
+    assert (try verify_address_pattern_str("/{foo,/bar")).is_err()
+    assert (try verify_address_pattern_str("/{foo")).is_err()
+    assert (try verify_address_pattern_str("/foo{,")).is_err()
+}
+
+test "address_matcher_multi_star_backtracking_and_anti_redos" {
+    // Multiple '*' in one segment and prefix-overlapping choices
+    assert match_osc_address_str("/*a*b*c", "/xxaayybbzzc")
+    assert !match_osc_address_str("/*a*b*c", "/xxaayybbzzd")
+    assert match_osc_address_str("/{a,ab}c", "/abc")
+    assert match_osc_address_str("/{a,ab}{c,bc}", "/abbc")
+    assert match_osc_address_str("/synth/*{sine,saw,tri}*/gain", "/synth/vco1sawtooth/gain")
+
+    // Adversarial multi-star input must finish linearly without exponential blowup
+    let addr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(110u64)
+    addr.push_byte(0x2Fu8) // '/'
+    let i: u64 = 0u64
+    while i < 96u64 {
+        addr.push_byte(0x61u8) // 'a'
+        i += 1u64
+    }
+    addr.push_byte(0x63u8) // 'c'
+    assert !match_osc_address("/*a*a*a*a*a*a*a*a*a*a*b", addr.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 4. OSC 1.0 / 1.1 Symbol ('S'), Exact Padding (1..4 NULs / 0..3 Blob Pads)
+// ---------------------------------------------------------------------------
+
+test "osc_symbol_tag_s_encode_decode_streaming_and_owned" {
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Symbol("osc.udp"))
+    args.push(.String("plain"))
+    args.push(.Symbol(""))
+    let pkt: OscPacket = .Message(OscMessage.new("/sym/test", move args))
+    let raw: Vec<u8> = encode(pkt)?
+
+    // Check streaming view yields .Symbol vs .String distinctly
+    let view: OscPacketView = parse_packet_view(raw.view_of())?
+    let .Message(mv) = view else { assert false; return }
+    assert std.bytes.eq(mv.tags_bytes(), "SsS")
+    let it: OscArgIter = mv.args()
+    let a0: Option<OscArgView> = it.next()?
+    let .Some(.Symbol(s0)) = a0 else { assert false; return }
+    assert std.bytes.eq(s0, "osc.udp")
+    let a1: Option<OscArgView> = it.next()?
+    let .Some(.String(s1)) = a1 else { assert false; return }
+    assert std.bytes.eq(s1, "plain")
+    let a2: Option<OscArgView> = it.next()?
+    let .Some(.Symbol(s2)) = a2 else { assert false; return }
+    assert s2.len() == 0u64
+    assert it.next()? is .None
+
+    let decoded: OscPacket = decode_udp_exact(raw.view_of())?
+    assert decoded == pkt
+}
+
+test "string_padding_1_to_4_zeros_all_mod4_lengths" {
+    // Strings of length 0..=8 must produce 4,4,4,4, 8,8,8,8, 12 bytes with 1..4 NULs
+    let samples: [str; 9] = ["", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh"]
+    let expected_lens: [u64; 9] = [4u64, 4u64, 4u64, 4u64, 8u64, 8u64, 8u64, 8u64, 12u64]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let s: str = samples[i]
+        let enc: Vec<u8> = encode_string(s)?
+        assert enc.len() == expected_lens[i]
+        // At least 1 trailing NUL, and all padding bytes are 0
+        let p: u64 = s.len()
+        while p < enc.len() {
+            assert enc[p] == 0u8
+            p += 1u64
+        }
+        let sp: OscStringSpan = scan_osc_string(enc.view_of(), 0u64, enc.len(), true)?
+        assert sp.raw_end == s.len()
+        assert sp.next_pos == enc.len()
+        i += 1u64
+    }
+}
+
+test "blob_padding_0_to_3_zeros_all_mod4_lengths" {
+    let blen: u64 = 0u64
+    while blen <= 9u64 {
+        let blob: Vec<u8> = Vec.with_capacity(blen)
+        let k: u64 = 0u64
+        while k < blen {
+            blob.push((0xA0u64 + k).to_u8())
+            k += 1u64
+        }
+        let args: Vec<OscType> = Vec.new()
+        args.push(.Blob(move blob))
+        let pkt: OscPacket = .Message(OscMessage.new("/b", move args))
+        let raw: Vec<u8> = encode(pkt)?
+        // "/b\0\0" (4) + ",b\0\0" (4) + len (4) + padded_blob_len(blen)
+        assert raw.len() == 12u64 + padded_blob_len(blen)
+        let p: u64 = 12u64 + blen
+        while p < raw.len() {
+            assert raw[p] == 0u8
+            p += 1u64
+        }
+        let decoded: OscPacket = decode_udp_exact(raw.view_of())?
+        assert decoded == pkt
+        blen += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strict Validation, Error Taxonomy & Anti-DoS Limit Enforcement
+// ---------------------------------------------------------------------------
+
+test "strict_vs_permissive_nonzero_padding" {
+    // "/a\0\xFF" + ",\0\0\0" -> non-zero padding byte at offset 3
+    let bad_str_pad: [u8; 8] = [0x2Fu8, 0x61u8, 0x00u8, 0xFFu8, 0x2Cu8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_udp(bad_str_pad)) == .Err(.NonZeroPadding { offset: 3u64, raw: 0xFFu8 })
+    let (_, ok_perm): ([u8], OscPacket) = decode_udp_with_limits(bad_str_pad, OscLimits.permissive())?
+    assert ok_perm == .Message(OscMessage.empty("/a"))
+
+    // Blob with length 1 and non-zero padding byte
+    let bad_blob_pad: [u8; 16] = [
+        0x2Fu8, 0x62u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x62u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x42u8, 0x00u8, 0x99u8, 0x00u8,
+    ]
+    assert (try decode_udp(bad_blob_pad)) == .Err(.NonZeroPadding { offset: 14u64, raw: 0x99u8 })
+    let (_, ok_blob): ([u8], OscPacket) = decode_udp_with_limits(bad_blob_pad, OscLimits.permissive())?
+    let exp_b: Vec<u8> = Vec.new()
+    exp_b.push(0x42u8)
+    let exp_args: Vec<OscType> = Vec.new()
+    exp_args.push(.Blob(move exp_b))
+    assert ok_blob == .Message(OscMessage.new("/b", move exp_args))
+}
+
+test "error_taxonomy_malformed_packets_and_args" {
+    // Empty packet
+    assert (try decode_udp([])) == .Err(.EmptyPacket)
+
+    // Bad address prefix (neither '/' nor "#bundle")
+    let bad_addr: [u8; 8] = [0x61u8, 0x62u8, 0x00u8, 0x00u8, 0x2Cu8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_udp(bad_addr)) == .Err(.InvalidAddressOrBundle { offset: 0u64 })
+
+    // Bad '#' prefix ("#bogus\0\0")
+    let bad_hash: [u8; 16] = [
+        0x23u8, 0x62u8, 0x6Fu8, 0x67u8, 0x75u8, 0x73u8, 0x00u8, 0x00u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ]
+    assert (try decode_udp(bad_hash)) == .Err(.InvalidAddressOrBundle { offset: 0u64 })
+
+    // Missing NUL terminator
+    assert (try decode_udp("/abc")) == .Err(.MissingNullTerminator { offset: 0u64 })
+
+    // Invalid UTF-8 in address
+    let bad_utf8: [u8; 8] = [0x2Fu8, 0xFFu8, 0x00u8, 0x00u8, 0x2Cu8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_udp(bad_utf8)) == .Err(.InvalidUtf8 { offset: 0u64 })
+
+    // Missing type tag comma
+    let no_comma: [u8; 8] = [0x2Fu8, 0x61u8, 0x00u8, 0x00u8, 0x69u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try decode_udp(no_comma)) == .Err(.MissingTypeTagComma { offset: 4u64 })
+
+    // Unknown type tag 'x'
+    let bad_tag: [u8; 8] = [0x2Fu8, 0x61u8, 0x00u8, 0x00u8, 0x2Cu8, 0x78u8, 0x00u8, 0x00u8]
+    assert (try decode_udp(bad_tag)) == .Err(.UnknownTypeTag { offset: 5u64, tag: 0x78u8 })
+
+    // Unmatched ']' outside array
+    let bad_close: [u8; 8] = [0x2Fu8, 0x61u8, 0x00u8, 0x00u8, 0x2Cu8, 0x5Du8, 0x00u8, 0x00u8]
+    assert (try decode_udp(bad_close)) == .Err(.UnmatchedArrayClose { offset: 5u64 })
+
+    // Unclosed '[' array
+    let bad_open: [u8; 12] = [
+        0x2Fu8, 0x61u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x5Bu8, 0x69u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    assert (try decode_udp(bad_open)) == .Err(.UnclosedArray { depth: 1u64 })
+
+    // Invalid char (UTF-16 surrogate 0xD800 and out-of-range 0x110000)
+    let bad_char_sur: [u8; 12] = [
+        0x2Fu8, 0x61u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x63u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0xD8u8, 0x00u8,
+    ]
+    assert (try decode_udp(bad_char_sur)) == .Err(.InvalidChar { offset: 8u64, codepoint: 0xD800u32 })
+
+    let bad_char_hi: [u8; 12] = [
+        0x2Fu8, 0x61u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x63u8, 0x00u8, 0x00u8,
+        0x00u8, 0x11u8, 0x00u8, 0x00u8,
+    ]
+    assert (try decode_udp(bad_char_hi)) == .Err(.InvalidChar { offset: 8u64, codepoint: 0x11_0000u32 })
+
+    // Negative blob length (high bit set: 0x8000_0001)
+    let neg_blob: [u8; 12] = [
+        0x2Fu8, 0x61u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x62u8, 0x00u8, 0x00u8,
+        0x80u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    assert (try decode_udp(neg_blob)) == .Err(.InvalidBlobLength { offset: 8u64, length: 0x8000_0001u32 })
+
+    // Trailing bytes caught by decode_udp_exact, returned by decode_udp
+    let with_tail: [u8; 12] = [
+        0x2Fu8, 0x61u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8,
+    ]
+    let (rem, m): ([u8], OscPacket) = decode_udp(with_tail)?
+    assert rem.len() == 4u64 && rem[0u64] == 0xDEu8
+    assert m == .Message(OscMessage.empty("/a"))
+    assert (try decode_udp_exact(with_tail)) == .Err(.TrailingBytes { offset: 8u64, remaining: 4u64 })
+}
+
+test "error_taxonomy_truncated_bundles_and_anti_dos_limits" {
+    // Truncated bundle timetag (only 12 bytes)
+    let short_tt: [u8; 12] = [
+        0x23u8, 0x62u8, 0x75u8, 0x6Eu8, 0x64u8, 0x6Cu8, 0x65u8, 0x00u8,
+        0u8, 0u8, 0u8, 1u8,
+    ]
+    assert (try decode_udp(short_tt)) == .Err(.UnexpectedEof { offset: 8u64, needed: 8u64, available: 4u64 })
+
+    // Bundle element length = 0 -> InvalidBundleLength
+    let zero_elem: [u8; 20] = [
+        0x23u8, 0x62u8, 0x75u8, 0x6Eu8, 0x64u8, 0x6Cu8, 0x65u8, 0x00u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    assert (try decode_udp(zero_elem)) == .Err(.InvalidBundleLength { offset: 16u64, length: 0u32 })
+
+    // Bundle element declared 100 bytes, only 4 available
+    let trunc_elem: [u8; 24] = [
+        0x23u8, 0x62u8, 0x75u8, 0x6Eu8, 0x64u8, 0x6Cu8, 0x65u8, 0x00u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 100u8,
+        0x2Fu8, 0x61u8, 0u8, 0u8,
+    ]
+    assert (try decode_udp(trunc_elem))
+        == .Err(.BundleShorterThanExpected { offset: 16u64, declared: 100u64, available: 4u64 })
+
+    // Anti-DoS max_depth on nested bundles
+    let deep: OscPacket = make_golden_bundle_packet()
+    let deep_raw: Vec<u8> = encode(deep)?
+    let lim_d1: OscLimits = OscLimits {
+        max_depth: 1u32,
+        max_args: 1024u32,
+        max_blob_len: 1024u32,
+        strict_padding: true,
+    }
+    assert (try decode_udp_with_limits(deep_raw.view_of(), lim_d1)) == .Err(.MaxDepthExceeded { max_depth: 1u64 })
+
+    // Anti-DoS max_depth on nested arrays
+    let all_raw: Vec<u8> = encode(make_all_types_packet())?
+    assert (try decode_udp_with_limits(all_raw.view_of(), lim_d1)) == .Err(.MaxDepthExceeded { max_depth: 1u64 })
+
+    // Anti-DoS max_args
+    let lim_a2: OscLimits = OscLimits {
+        max_depth: 32u32,
+        max_args: 2u32,
+        max_blob_len: 1024u32,
+        strict_padding: true,
+    }
+    assert (try decode_udp_with_limits(all_raw.view_of(), lim_a2)) == .Err(.MaxArgsExceeded { max_args: 2u64 })
+
+    // Anti-DoS max_blob_len
+    let lim_b2: OscLimits = OscLimits {
+        max_depth: 32u32,
+        max_args: 1024u32,
+        max_blob_len: 2u32,
+        strict_padding: true,
+    }
+    assert (try decode_udp_with_limits(all_raw.view_of(), lim_b2))
+        == .Err(.MaxBlobExceeded { length: 3u64, max_len: 2u64 })
+}
+
+test "encoder_rejects_embedded_nul_invalid_char_and_small_buffer" {
+    let nul_str: [u8; 3] = [0x2Fu8, 0x00u8, 0x61u8]
+    let out: [u8; 16] = [0u8; 16]
+    let w: SliceOscWriter = SliceOscWriter.new()
+    assert (try w.write_osc_string(mut out, nul_str)) == .Err(.EmbeddedNullByte { offset: 1u64 })
+    assert (try w.write_char(mut out, 0xD800u32)) == .Err(.InvalidChar { offset: 0u64, codepoint: 0xD800u32 })
+
+    let tiny: [u8; 4] = [0u8; 4]
+    let pkt: OscPacket = .Message(OscMessage.empty("/some/addr"))
+    assert (try encode_packet_into_slice(pkt, mut tiny)) is .Err(.BufferTooSmall { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 6. TCP Framing (`decode_tcp`, `decode_tcp_vec`, Bundles, Partial Streams)
+// ---------------------------------------------------------------------------
+
+test "tcp_stream_multiple_messages_and_bundles_plus_partial_tail" {
+    let p1: OscPacket = .Message(OscMessage.empty("/first"))
+    let p2: OscPacket = make_golden_bundle_packet()
+    let p3: OscPacket = make_all_types_packet()
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = encode_into_tcp(p1, mut stream)?
+    let _ = encode_into_tcp(p2, mut stream)?
+    let _ = encode_into_tcp(p3, mut stream)?
+
+    // Full decode_tcp_vec gets all 3 packets and empty tail
+    let (tail_all, pkts_all): ([u8], Vec<OscPacket>) = decode_tcp_vec(stream.view_of())?
+    assert tail_all.len() == 0u64
+    assert pkts_all.len() == 3u64
+    assert pkts_all[0u64] == p1
+    assert pkts_all[1u64] == p2
+    assert pkts_all[2u64] == p3
+
+    // Truncate last 10 bytes of 3rd packet -> decode_tcp_vec returns first 2 + unconsumed tail
+    let partial_slice: [u8] = stream.view_of()[0u64..stream.len() - 10u64]
+    let (tail_part, pkts_part): ([u8], Vec<OscPacket>) = decode_tcp_vec(partial_slice)?
+    assert pkts_part.len() == 2u64
+    assert pkts_part[0u64] == p1
+    assert pkts_part[1u64] == p2
+    assert tail_part.len() > 0u64
+
+    // Single decode_tcp on partial slice returns (slice, .None)
+    let (rem_none, opt_none): ([u8], Option<OscPacket>) = decode_tcp(tail_part)?
+    assert opt_none is .None
+    assert rem_none.len() == tail_part.len()
+
+    // Partial 2-byte header in decode_tcp_vec leaves 2-byte remainder without error
+    let tiny_hdr: [u8; 2] = [0x00u8, 0x00u8]
+    let (rem2, empty2): ([u8], Vec<OscPacket>) = decode_tcp_vec(tiny_hdr)?
+    assert empty2.len() == 0u64
+    assert rem2.len() == 2u64
+
+    // Invalid TCP frame lengths (0 and negative i32)
+    let zero_tcp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert (try decode_tcp(zero_tcp)) == .Err(.InvalidTcpLength { length: 0u32 })
+    let neg_tcp: [u8; 4] = [0x80u8, 0u8, 0u8, 0x10u8]
+    assert (try decode_tcp(neg_tcp)) == .Err(.InvalidTcpLength { length: 0x8000_0010u32 })
+}
+
+test "osc_cursor_udp_concatenated_and_tcp_iteration" {
+    let p1: OscPacket = .Message(OscMessage.empty("/a"))
+    let p2: OscPacket = make_all_types_packet()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n1: u64 = encode_into(p1, mut raw)?
+    let n2: u64 = encode_into(p2, mut raw)?
+
+    let cur: OscCursor = OscCursor.new(raw.view_of())
+    assert cur.len() == n1 + n2
+    assert cur.remaining() == n1 + n2
+    let v1: OscPacketView = cur.next_udp_packet()?
+    let .Message(m1) = v1 else { assert false; return }
+    assert std.bytes.eq(m1.addr_bytes(), "/a")
+    assert cur.pos() == n1
+
+    let v2: OscPacketView = cur.next_udp_packet()?
+    let .Message(m2) = v2 else { assert false; return }
+    assert std.bytes.eq(m2.addr_bytes(), "/another/address/1")
+    assert cur.is_empty()
+    cur.finish()?
+
+    // Also test OscCursor.next_tcp_packet with nested bundle
+    let tcp_buf: [u8; 256] = [0u8; 256]
+    let tn: u64 = encode_tcp_into_slice(make_golden_bundle_packet(), mut tcp_buf)?
+    let tcur: OscCursor = OscCursor.new(tcp_buf[0u64..tn])
+    let tpkt: Option<OscPacketView> = tcur.next_tcp_packet()?
+    let .Some(.Bundle(bv)) = tpkt else { assert false; return }
+    assert bv.timetag == OscTime.new(1234u32, 4321u32)
+    tcur.finish()?
+}
+
+test "slice_osc_writer_manual_nested_bundle_matches_golden_hex" {
+    let out: [u8; 256] = [0u8; 256]
+    let w: SliceOscWriter = SliceOscWriter.new()
+    w.write_bundle_header(mut out, OscTime.new(1234u32, 4321u32))?
+
+    // Element 1: /view/1 (no args)
+    let m1: OscLengthMark = w.begin_element(mut out)?
+    w.write_message_header(mut out, "/view/1", "")?
+    assert w.end_element(mut out, m1)? == 12u64
+
+    // Element 2: /mixer/channel/1/amp ,f 0.9
+    let m2: OscLengthMark = w.begin_element(mut out)?
+    w.write_message_header(mut out, "/mixer/channel/1/amp", "f")?
+    w.write_float(mut out, 0.9f32)?
+    assert w.end_element(mut out, m2)? == 32u64
+
+    // Element 3: Nested #bundle (5678, 8765)
+    let m3: OscLengthMark = w.begin_element(mut out)?
+    w.write_bundle_header(mut out, OscTime.new(5678u32, 8765u32))?
+
+    let m3a: OscLengthMark = w.begin_element(mut out)?
+    w.write_message_header(mut out, "/osc/1/freq", "i")?
+    w.write_int(mut out, 440i32)?
+    assert w.end_element(mut out, m3a)? == 20u64
+
+    let m3b: OscLengthMark = w.begin_element(mut out)?
+    w.write_message_header(mut out, "/osc/1/phase", "f")?
+    w.write_float(mut out, -0.4f32)?
+    assert w.end_element(mut out, m3b)? == 24u64
+
+    assert w.end_element(mut out, m3)? == 68u64
+    assert w.written_len() == 140u64
+    assert std.bytes.eq(out[0u64..w.written_len()], from_hex(GOLDEN_BUNDLE).view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Extra Edge Cases: Empty Arrays, Deep Arrays, Special Floats, Unicode
+// ---------------------------------------------------------------------------
+
+test "empty_and_deeply_nested_osc_arrays_roundtrip" {
+    let inner_empty: Vec<OscType> = Vec.new()
+    let lvl2: Vec<OscType> = Vec.new()
+    lvl2.push(.Array(OscArray.new(move inner_empty)))
+    lvl2.push(.Int(-1i32))
+    let lvl1: Vec<OscType> = Vec.new()
+    lvl1.push(.Array(OscArray.new(move lvl2)))
+    lvl1.push(.Bool(true))
+
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Array(OscArray.empty()))
+    args.push(.Array(OscArray.new(move lvl1)))
+    args.push(.Nil)
+
+    let pkt: OscPacket = .Message(OscMessage.new("/arr/nested", move args))
+    let raw: Vec<u8> = encode(pkt)?
+    let dec: OscPacket = decode_udp_exact(raw.view_of())?
+    assert dec == pkt
+
+    // Verify exact tag string: ",[][[[]i]T]N"
+    let pv: OscPacketView = parse_packet_view(raw.view_of())?
+    let .Message(mv) = pv else { assert false; return }
+    assert std.bytes.eq(mv.tags_bytes(), "[][[[]i]T]N")
+}
+
+test "extreme_integers_special_floats_and_unicode_utf8_strings" {
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Int(-2_147_483_648i32))
+    args.push(.Int(2_147_483_647i32))
+    args.push(.Long(-9_223_372_036_854_775_807i64 - 1i64))
+    args.push(.Long(9_223_372_036_854_775_807i64))
+    args.push(.Float(std.f32.from_bits(0x7F80_0000u32))) // +Inf
+    args.push(.Float(std.f32.from_bits(0xFF80_0000u32))) // -Inf
+    args.push(.Float(std.f32.from_bits(0x8000_0000u32))) // -0.0
+    args.push(.Double(std.f64.from_bits(0x7FF0_0000_0000_0000u64))) // +Inf
+    args.push(.Double(std.f64.from_bits(0xFFF0_0000_0000_0000u64))) // -Inf
+    args.push(.Char(0x1F3B5u32)) // Musical note emoji U+1F3B5
+    args.push(.String("synth-日本語-🎵"))
+    args.push(.Symbol("osc://αβγ"))
+
+    let pkt: OscPacket = .Message(OscMessage.new("/unicode/αβγ", move args))
+    let raw: Vec<u8> = encode(pkt)?
+    let dec: OscPacket = decode_udp_exact(raw.view_of())?
+    assert dec == pkt
+
+    // Verify -0.0 sign bit preserved exactly on the wire
+    let pv: OscPacketView = parse_packet_view(raw.view_of())?
+    let .Message(mv) = pv else { assert false; return }
+    let it: OscArgIter = mv.args()
+    let k: u64 = 0u64
+    let neg_zero_bits: u32 = 0u32
+    while true {
+        let opt: Option<OscArgView> = it.next()?
+        let .Some(arg) = opt else { break }
+        if k == 6u64 {
+            let .Float(fv) = arg else { assert false; return }
+            neg_zero_bits = fv.to_bits()
+        }
+        k += 1u64
+    }
+    assert neg_zero_bits == 0x8000_0000u32
+}
+
+test "bundle_with_trailing_bytes_inside_element_is_rejected" {
+    // Construct a bundle with one element of length 12 whose message is only 8 bytes ("/a\0\0,\0\0\0" + 4 trailing zeros)
+    let raw: [u8; 32] = [
+        0x23u8, 0x62u8, 0x75u8, 0x6Eu8, 0x64u8, 0x6Cu8, 0x65u8, 0x00u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 12u8,
+        0x2Fu8, 0x61u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try decode_udp(raw)) == .Err(.TrailingBytes { offset: 8u64, remaining: 4u64 })
+}
+
+test "truncated_each_fixed_width_argument_type_returns_unexpected_eof" {
+    // Message "/a\0\0,<tag>\0\0" (8 bytes) followed by insufficient payload bytes
+    let trunc_i: [u8; 11] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x69u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_udp(trunc_i)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 3u64 })
+
+    let trunc_f: [u8; 10] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x66u8, 0u8, 0u8, 0x3Fu8, 0x80u8]
+    assert (try decode_udp(trunc_f)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 2u64 })
+
+    let trunc_h: [u8; 15] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x68u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_udp(trunc_h)) == .Err(.UnexpectedEof { offset: 8u64, needed: 8u64, available: 7u64 })
+
+    let trunc_d: [u8; 12] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x64u8, 0u8, 0u8, 0x40u8, 0x09u8, 0x21u8, 0xFBu8]
+    assert (try decode_udp(trunc_d)) == .Err(.UnexpectedEof { offset: 8u64, needed: 8u64, available: 4u64 })
+
+    let trunc_t: [u8; 12] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x74u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_udp(trunc_t)) == .Err(.UnexpectedEof { offset: 8u64, needed: 8u64, available: 4u64 })
+
+    let trunc_c: [u8; 9] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x63u8, 0u8, 0u8, 0u8]
+    assert (try decode_udp(trunc_c)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 1u64 })
+
+    let trunc_r: [u8; 11] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x72u8, 0u8, 0u8, 255u8, 128u8, 64u8]
+    assert (try decode_udp(trunc_r)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 3u64 })
+
+    let trunc_m: [u8; 10] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x6Du8, 0u8, 0u8, 0u8, 0x90u8]
+    assert (try decode_udp(trunc_m)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 2u64 })
+}
+
+test "truncated_string_and_blob_payloads_return_errors" {
+    // String argument with NUL at offset 10 (len 2, needs 4 bytes total -> offset 8..12) but packet ends at 11
+    let trunc_s_pad: [u8; 11] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x73u8, 0u8, 0u8, 0x68u8, 0x69u8, 0u8]
+    assert (try decode_udp(trunc_s_pad)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 3u64 })
+
+    // Blob declares 5 bytes (padded 8) but only 5 payload bytes present (missing 3 padding bytes)
+    let trunc_b_pad: [u8; 17] = [
+        0x2Fu8, 0x61u8, 0u8, 0u8,
+        0x2Cu8, 0x62u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 5u8,
+        1u8, 2u8, 3u8, 4u8, 5u8,
+    ]
+    assert (try decode_udp(trunc_b_pad)) == .Err(.UnexpectedEof { offset: 12u64, needed: 8u64, available: 5u64 })
+
+    // Blob missing length prefix entirely
+    let no_b_len: [u8; 10] = [0x2Fu8, 0x61u8, 0u8, 0u8, 0x2Cu8, 0x62u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_udp(no_b_len)) == .Err(.UnexpectedEof { offset: 8u64, needed: 4u64, available: 2u64 })
+}
+
+test "zero_payload_type_tags_true_false_nil_inf" {
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Bool(true))
+    args.push(.Bool(false))
+    args.push(.Nil)
+    args.push(.Inf)
+    args.push(.Bool(true))
+    let pkt: OscPacket = .Message(OscMessage.new("/flags", move args))
+    let raw: Vec<u8> = encode(pkt)?
+    // "/flags\0\0" (8) + ",TFNIT\0\0" (8) + 0 payload bytes = 16 bytes
+    assert raw.len() == 16u64
+    let dec: OscPacket = decode_udp_exact(raw.view_of())?
+    assert dec == pkt
+}
+
+test "osc_arg_iter_accessors_depth_count_and_remaining" {
+    let raw: Vec<u8> = encode(make_all_types_packet())?
+    let view: OscPacketView = parse_packet_view(raw.view_of())?
+    let .Message(mv) = view else { assert false; return }
+    assert std.bytes.eq(mv.addr_bytes(), "/another/address/1")
+    let it: OscArgIter = mv.args()
+    assert it.remaining_tags() == 23u64
+    assert it.array_depth() == 0u64
+    assert it.arg_count() == 0u64
+
+    let max_depth_seen: u64 = 0u64
+    while true {
+        let opt: Option<OscArgView> = it.next()?
+        if opt is .None { break }
+        if it.array_depth() > max_depth_seen {
+            max_depth_seen = it.array_depth()
+        }
+    }
+    assert max_depth_seen == 2u64
+    assert it.array_depth() == 0u64
+    assert it.remaining_tags() == 0u64
+    assert it.arg_count() == 19u64 // 15 top-level scalar args + 4 array scalar items (42, 1.23, 3.21, "Yay")
+    assert it.data_pos() == raw.len()
+}
+
+test "osc_bundle_iter_accessors_and_three_level_nesting" {
+    let leaf_args: Vec<OscType> = Vec.new()
+    leaf_args.push(.Int(999i32))
+    let lvl3_c: Vec<OscPacket> = Vec.new()
+    lvl3_c.push(.Message(OscMessage.new("/deep/leaf", move leaf_args)))
+
+    let lvl2_c: Vec<OscPacket> = Vec.new()
+    lvl2_c.push(.Bundle(OscBundle.new(OscTime.new(30u32, 3u32), move lvl3_c)))
+
+    let lvl1_c: Vec<OscPacket> = Vec.new()
+    lvl1_c.push(.Bundle(OscBundle.new(OscTime.new(20u32, 2u32), move lvl2_c)))
+
+    let root: OscPacket = .Bundle(OscBundle.new(OscTime.new(10u32, 1u32), move lvl1_c))
+    let raw: Vec<u8> = encode(root)?
+
+    let pv: OscPacketView = parse_packet_view(raw.view_of())?
+    let .Bundle(b1) = pv else { assert false; return }
+    assert b1.timetag == OscTime.new(10u32, 1u32)
+    let it1: OscBundleIter = b1.iter()
+    assert it1.pos() == 16u64
+    assert it1.remaining() == raw.len() - 16u64
+    let .Some(.Bundle(b2)) = it1.next_packet()? else { assert false; return }
+    assert it1.remaining() == 0u64
+    assert b2.timetag == OscTime.new(20u32, 2u32)
+    let it2: OscBundleIter = b2.iter()
+    let .Some(.Bundle(b3)) = it2.next_packet()? else { assert false; return }
+    assert b3.timetag == OscTime.new(30u32, 3u32)
+    let it3: OscBundleIter = b3.iter()
+    let .Some(.Message(m)) = it3.next_packet()? else { assert false; return }
+    assert std.bytes.eq(m.addr_bytes(), "/deep/leaf")
+    assert decode_udp_exact(raw.view_of())? == root
+}
+
+test "tcp_framing_of_empty_bundle_and_back_to_back_bundles" {
+    let b1: OscPacket = .Bundle(OscBundle.new(OscTime.immediate(), Vec.new()))
+    let b2: OscPacket = make_golden_bundle_packet()
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n1: u64 = encode_into_tcp(b1, mut stream)?
+    let n2: u64 = encode_into_tcp(b2, mut stream)?
+    assert n1 == 20u64
+    assert n2 == 144u64
+    let (tail, pkts): ([u8], Vec<OscPacket>) = decode_tcp_vec(stream.view_of())?
+    assert tail.len() == 0u64
+    assert pkts.len() == 2u64
+    assert pkts[0u64] == b1
+    assert pkts[1u64] == b2
+}
+
+test "slice_osc_writer_reset_reuse_and_invalid_mark_guard" {
+    let buf: [u8; 64] = [0u8; 64]
+    let w: SliceOscWriter = SliceOscWriter.new()
+    w.write_message_header(mut buf, "/first", "i")?
+    w.write_int(mut buf, 11i32)?
+    let len1: u64 = w.written_len()
+    assert decode_udp_exact(buf[0u64..len1])? == .Message(OscMessage.new("/first", [OscType.Int(11i32)]))
+
+    // Reuse same buffer with reset()
+    w.reset()
+    assert w.written_len() == 0u64
+    w.write_message_header(mut buf, "/second", "T")?
+    let len2: u64 = w.written_len()
+    assert decode_udp_exact(buf[0u64..len2])? == .Message(OscMessage.new("/second", [OscType.Bool(true)]))
+
+    // Invalid mark where body_start > w.pos must return InvalidMark
+    let bad_mark: OscLengthMark = OscLengthMark { len_pos: 0u64, body_start: 100u64 }
+    assert (try w.end_element(mut buf, bad_mark)) == .Err(.InvalidMark)
+}
+
+test "osc_time_ordering_and_calendar_boundary_dates" {
+    let t1: OscTime = OscTime.new(2_208_988_800u32, 0u32)
+    let t2: OscTime = OscTime.new(2_208_988_800u32, 1u32)
+    let t3: OscTime = OscTime.new(2_208_988_801u32, 0u32)
+    assert t1 < t2 && t2 < t3 && t1 < t3
+
+    // 2000-02-29T00:00:00.000000000Z (400-year leap day) = Unix 951782400
+    let y2k_leap: OscTime = OscTime.from_unix(951_782_400i64, 0u32)?
+    assert y2k_leap.to_iso8601_str() == "2000-02-29T00:00:00.000000000Z"
+
+    // 2036-02-07T06:28:15.000000000Z (max NTP 32-bit second = 0xFFFFFFFF)
+    let ntp_max: OscTime = OscTime.new(0xFFFF_FFFFu32, 0u32)
+    assert ntp_max.to_iso8601_str() == "2036-02-07T06:28:15.000000000Z"
+
+    // Pre-Unix OscTime falls back gracefully to "{sec}.{frac}" string
+    let pre_unix: OscTime = OscTime.new(4u32, 2u32)
+    assert pre_unix.to_iso8601_str() == "4.2"
+}
+
+test "osc_address_and_matcher_accessors_and_edge_cases" {
+    let addr: OscAddress = OscAddress.new("/daw/track/42/gain")?
+    assert addr.as_str() == "/daw/track/42/gain"
+    assert std.bytes.eq(addr.as_bytes(), "/daw/track/42/gain")
+
+    let matcher: OscMatcher = OscMatcher.new("/daw/track/[0-9][0-9]/{gain,pan}")?
+    assert matcher.pattern() == "/daw/track/[0-9][0-9]/{gain,pan}"
+    assert matcher.match_address(addr)
+    assert !matcher.match_bytes("/daw/track/4/gain")
+    assert !matcher.match_bytes("not-an-address")
+
+    let mv: OscMatcherView = OscMatcherView.new("/fx/*/bypass")?
+    assert std.bytes.eq(mv.pattern_bytes(), "/fx/*/bypass")
+    assert mv.match_address(OscAddress.new("/fx/reverb/bypass")?)
+    assert !mv.match_address(OscAddress.new("/fx/reverb/mix")?)
+}
+
+test "is_address_char_exact_ascii_classification" {
+    // Disallowed special OSC characters and controls
+    assert !is_address_char(0x00u8)
+    assert !is_address_char(0x1Fu8)
+    assert !is_address_char(0x20u8) // ' '
+    assert !is_address_char(0x23u8) // '#'
+    assert !is_address_char(0x2Au8) // '*'
+    assert !is_address_char(0x2Cu8) // ','
+    assert !is_address_char(0x2Fu8) // '/'
+    assert !is_address_char(0x3Fu8) // '?'
+    assert !is_address_char(0x5Bu8) // '['
+    assert !is_address_char(0x5Du8) // ']'
+    assert !is_address_char(0x7Bu8) // '{'
+    assert !is_address_char(0x7Du8) // '}'
+    assert !is_address_char(0x7Fu8) // DEL
+    assert !is_address_char(0x80u8) // non-ASCII
+
+    // Allowed address characters (including '!', '-', '_', '.', digits, letters)
+    assert is_address_char(0x21u8) // '!'
+    assert is_address_char(0x2Du8) // '-'
+    assert is_address_char(0x2Eu8) // '.'
+    assert is_address_char(0x30u8) // '0'
+    assert is_address_char(0x41u8) // 'A'
+    assert is_address_char(0x5Cu8) // '\'
+    assert is_address_char(0x5Fu8) // '_'
+    assert is_address_char(0x61u8) // 'a'
+    assert is_address_char(0x7Eu8) // '~'
+}
+
+test "midi_and_color_wire_byte_order_exact" {
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Color(OscColor.new(0x11u8, 0x22u8, 0x33u8, 0x44u8)))
+    args.push(.Midi(OscMidiMessage.new(0x02u8, 0x90u8, 0x3Cu8, 0x7Fu8)))
+    let raw: Vec<u8> = encode(.Message(OscMessage.new("/cm", move args)))?
+    // "/cm\0" (4) + ",rm\0" (4) + 4B color + 4B midi = 16 bytes
+    assert raw.len() == 16u64
+    assert raw[8u64] == 0x11u8 && raw[9u64] == 0x22u8 && raw[10u64] == 0x33u8 && raw[11u64] == 0x44u8
+    assert raw[12u64] == 0x02u8 && raw[13u64] == 0x90u8 && raw[14u64] == 0x3Cu8 && raw[15u64] == 0x7Fu8
+}
+
+test "empty_message_address_with_single_slash_and_long_tag_padding" {
+    // "/\0\0\0" (4B) + ",iiii\0\0\0" (8B) + 16B = 28 bytes
+    let args: Vec<OscType> = Vec.new()
+    args.push(.Int(1i32))
+    args.push(.Int(2i32))
+    args.push(.Int(3i32))
+    args.push(.Int(4i32))
+    let pkt: OscPacket = .Message(OscMessage.new("/", move args))
+    let raw: Vec<u8> = encode(pkt)?
+    assert raw.len() == 28u64
+    assert decode_udp_exact(raw.view_of())? == pkt
+
+    // ",iii" has len 4 -> must pad with 4 NULs to 8 bytes!
+    let args3: Vec<OscType> = Vec.new()
+    args3.push(.Int(1i32))
+    args3.push(.Int(2i32))
+    args3.push(.Int(3i32))
+    let raw3: Vec<u8> = encode(.Message(OscMessage.new("/", move args3)))?
+    assert raw3.len() == 4u64 + 8u64 + 12u64
+    assert raw3[8u64] == 0u8 && raw3[9u64] == 0u8 && raw3[10u64] == 0u8 && raw3[11u64] == 0u8
+}
+
+test "osc_cursor_partial_tcp_frame_does_not_advance_position" {
+    let raw: Vec<u8> = encode_tcp(.Message(OscMessage.empty("/partial")))?
+    let partial: [u8] = raw.view_of()[0u64..raw.len() - 2u64]
+    let cur: OscCursor = OscCursor.new(partial)
+    let res: Option<OscPacketView> = cur.next_tcp_packet()?
+    assert res is .None
+    assert cur.pos() == 0u64
+    assert cur.remaining() == partial.len()
+    assert cur.remaining_slice().len() == partial.len()
+    assert cur.limits() == OscLimits.default()
+}
+
+test "display_formatting_float_double_and_empty_bundle" {
+    let f_str: str = format_osc_type(.Float(0.5f32))
+    assert f_str.starts_with("(f) 0.5")
+    let d_str: str = format_osc_type(.Double(123.5f64))
+    assert d_str.starts_with("(d) 123.5")
+    let epoch: OscTime = OscTime.from_unix(0i64, 0u32)?
+    let empty_b: OscBundle = OscBundle.new(epoch, Vec.new())
+    assert format_osc_bundle(empty_b) == "#bundle 1970-01-01T00:00:00.000000000Z {  }"
+}

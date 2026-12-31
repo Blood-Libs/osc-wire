@@ -1,0 +1,668 @@
+/// OSC 1.0 / 1.1 binary wire encoders:
+/// - Zero-allocation `SliceOscWriter` (`@derive(Copy)`) writing messages,
+///   arguments, arrays, nested `#bundle`s (with in-place 4-byte length patching),
+///   and TCP frames directly into a caller-provided `mut [u8]` slice under
+///   `@budget(max_heap_allocs: 0)`.
+/// - Growable owned encoders (`encode`, `encode_into`, `encode_tcp`,
+///   `encode_into_tcp`, `encode_string`, `encode_string_into`) matching `rosc`.
+namespace osc_wire
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `SliceOscWriter` (`mut [u8]`)
+// ---------------------------------------------------------------------------
+
+/// Saved 4-byte length-prefix slot for in-place bundle element or TCP frame patching.
+@derive(Copy, Eq, Show)
+pub struct OscLengthMark {
+    pub len_pos: u64,
+    pub body_start: u64,
+}
+
+/// Zero-allocation OSC 1.0 / 1.1 wire encoder writing into a caller-owned `mut [u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct SliceOscWriter {
+    pub pos: u64,
+}
+
+/// Create a `SliceOscWriter` positioned at offset `0`.
+@inline(always)
+pub fn SliceOscWriter.new() -> SliceOscWriter {
+    SliceOscWriter { pos: 0u64 }
+}
+
+/// Number of bytes written into the destination slice so far.
+@inline(always)
+pub fn SliceOscWriter.written_len(w: SliceOscWriter) -> u64 {
+    w.pos
+}
+
+/// Reset the cursor back to offset `0` to reuse the same destination buffer.
+@inline(always)
+pub fn SliceOscWriter.reset(mut w: SliceOscWriter) {
+    w.pos = 0u64
+}
+
+@inline(always)
+priv fn SliceOscWriter.ensure(w: SliceOscWriter, out: [u8], need: u64) fails { OscError } {
+    let avail: u64 = if w.pos <= out.len() { out.len() - w.pos } else { 0u64 }
+    if avail < need {
+        fail .BufferTooSmall { needed: need, available: avail }
+    }
+}
+
+/// Write an OSC NUL-terminated 4-byte-padded string from raw UTF-8 bytes.
+/// Rejects embedded NUL (`0x00`) bytes to preserve wire framing integrity.
+@inline
+pub fn SliceOscWriter.write_osc_string(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    bytes: [u8],
+) fails { OscError } {
+    let slen: u64 = bytes.len()
+    let nul: u64 = std.bytes.find_byte(bytes, 0u64, slen, 0u8)
+    if nul < slen {
+        fail .EmbeddedNullByte { offset: nul }
+    }
+    w.write_osc_string_unchecked(mut out, bytes)?
+}
+
+/// Fast path for writing an already NUL-free OSC string (1..4 NUL padding bytes).
+@inline
+pub fn SliceOscWriter.write_osc_string_unchecked(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    bytes: [u8],
+) fails { OscError } {
+    let slen: u64 = bytes.len()
+    let padded: u64 = padded_string_len(slen)
+    w.ensure(out, padded)?
+    let p: u64 = w.pos
+    // Zero the final 4-byte word before copying the tail so padding is always 0x00.
+    std.bytes.store_u32_be_slice(mut out, p + padded - 4u64, 0u32)
+    if slen > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[p..p + slen], bytes)
+    }
+    w.pos = p + padded
+}
+
+/// Write an OSC message header (`addr` + `','` + `tags_without_comma`, each
+/// NUL-terminated and 4-byte padded) in one zero-allocation pass.
+@inline
+pub fn SliceOscWriter.write_message_header(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    addr: [u8],
+    tags: [u8],
+) fails { OscError } {
+    w.write_osc_string(mut out, addr)?
+    let tlen: u64 = tags.len()
+    let nul: u64 = std.bytes.find_byte(tags, 0u64, tlen, 0u8)
+    if nul < tlen {
+        fail .EmbeddedNullByte { offset: nul }
+    }
+    let total_raw: u64 = 1u64 + tlen
+    let padded: u64 = padded_string_len(total_raw)
+    w.ensure(out, padded)?
+    let p: u64 = w.pos
+    std.bytes.store_u32_be_slice(mut out, p + padded - 4u64, 0u32)
+    out[p] = 0x2Cu8 // ','
+    if tlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[p + 1u64..p + 1u64 + tlen], tags)
+    }
+    w.pos = p + padded
+}
+
+/// Fast path for writing a message header when `addr` and `tags` are already
+/// known to be NUL-free (e.g., borrowed directly from an `OscMessageView`).
+@inline
+pub fn SliceOscWriter.write_message_header_unchecked(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    addr: [u8],
+    tags: [u8],
+) fails { OscError } {
+    w.write_osc_string_unchecked(mut out, addr)?
+    let tlen: u64 = tags.len()
+    let padded: u64 = padded_string_len(1u64 + tlen)
+    w.ensure(out, padded)?
+    let p: u64 = w.pos
+    std.bytes.store_u32_be_slice(mut out, p + padded - 4u64, 0u32)
+    out[p] = 0x2Cu8 // ','
+    if tlen > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[p + 1u64..p + 1u64 + tlen], tags)
+    }
+    w.pos = p + padded
+}
+
+/// Write an OSC `i` (32-bit big-endian signed integer).
+@inline(always)
+pub fn SliceOscWriter.write_int(mut w: SliceOscWriter, mut out: [u8], v: i32) fails { OscError } {
+    w.ensure(out, 4u64)?
+    std.bytes.store_u32_be_slice(mut out, w.pos, v.to_u32())
+    w.pos += 4u64
+}
+
+/// Write an OSC `f` (32-bit big-endian IEEE-754 float).
+@inline(always)
+pub fn SliceOscWriter.write_float(mut w: SliceOscWriter, mut out: [u8], v: f32) fails { OscError } {
+    w.ensure(out, 4u64)?
+    std.bytes.store_u32_be_slice(mut out, w.pos, v.to_bits())
+    w.pos += 4u64
+}
+
+/// Write an OSC `h` (64-bit big-endian signed integer).
+@inline(always)
+pub fn SliceOscWriter.write_long(mut w: SliceOscWriter, mut out: [u8], v: i64) fails { OscError } {
+    w.ensure(out, 8u64)?
+    std.bytes.store_u64_be_slice(mut out, w.pos, v.to_u64())
+    w.pos += 8u64
+}
+
+/// Write an OSC `d` (64-bit big-endian IEEE-754 double).
+@inline(always)
+pub fn SliceOscWriter.write_double(mut w: SliceOscWriter, mut out: [u8], v: f64) fails { OscError } {
+    w.ensure(out, 8u64)?
+    std.bytes.store_u64_be_slice(mut out, w.pos, v.to_bits())
+    w.pos += 8u64
+}
+
+/// Write an OSC `t` (64-bit NTP fixed-point timestamp).
+@inline(always)
+pub fn SliceOscWriter.write_time(mut w: SliceOscWriter, mut out: [u8], t: OscTime) fails { OscError } {
+    w.ensure(out, 8u64)?
+    std.bytes.store_u64_be_slice(mut out, w.pos, t.to_u64())
+    w.pos += 8u64
+}
+
+/// Write an OSC `c` (32-bit big-endian Unicode scalar character).
+@inline(always)
+pub fn SliceOscWriter.write_char(mut w: SliceOscWriter, mut out: [u8], cp: u32) fails { OscError } {
+    if !is_valid_unicode_scalar(cp) {
+        fail .InvalidChar { offset: w.pos, codepoint: cp }
+    }
+    w.ensure(out, 4u64)?
+    std.bytes.store_u32_be_slice(mut out, w.pos, cp)
+    w.pos += 4u64
+}
+
+/// Write an OSC `r` (32-bit RGBA color).
+@inline(always)
+pub fn SliceOscWriter.write_color(mut w: SliceOscWriter, mut out: [u8], c: OscColor) fails { OscError } {
+    w.ensure(out, 4u64)?
+    let p: u64 = w.pos
+    out[p] = c.red
+    out[p + 1u64] = c.green
+    out[p + 2u64] = c.blue
+    out[p + 3u64] = c.alpha
+    w.pos = p + 4u64
+}
+
+/// Write an OSC `m` (4-byte MIDI message).
+@inline(always)
+pub fn SliceOscWriter.write_midi(mut w: SliceOscWriter, mut out: [u8], m: OscMidiMessage) fails { OscError } {
+    w.ensure(out, 4u64)?
+    let p: u64 = w.pos
+    out[p] = m.port
+    out[p + 1u64] = m.status
+    out[p + 2u64] = m.data1
+    out[p + 3u64] = m.data2
+    w.pos = p + 4u64
+}
+
+/// Write an OSC `b` blob (`i32 BE len` + raw bytes + 0..3 zero padding bytes).
+@inline
+pub fn SliceOscWriter.write_blob(mut w: SliceOscWriter, mut out: [u8], blob: [u8]) fails { OscError } {
+    let blen: u64 = blob.len()
+    if blen > MAX_OSC_I32_LEN.to_u64() {
+        fail .InvalidBlobLength { offset: w.pos, length: MAX_OSC_I32_LEN }
+    }
+    let padded: u64 = padded_blob_len(blen)
+    let total: u64 = 4u64 + padded
+    w.ensure(out, total)?
+    let p: u64 = w.pos
+    std.bytes.store_u32_be_slice(mut out, p, blen.to_u32())
+    if padded > 0u64 {
+        std.bytes.store_u32_be_slice(mut out, p + 4u64 + padded - 4u64, 0u32)
+        let _ = std.slice.copy_bytes(mut out[p + 4u64..p + 4u64 + blen], blob)
+    }
+    w.pos = p + total
+}
+
+/// Write the wire payload bytes for any decoded `OscArgView` (zero bytes for
+/// `Bool`, `Nil`, `Inf`, `ArrayStart`, `ArrayEnd`).
+@inline
+pub fn SliceOscWriter.write_arg_view(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    arg: OscArgView,
+) fails { OscError } {
+    match arg {
+        .Int(x) => w.write_int(mut out, x)?,
+        .Float(x) => w.write_float(mut out, x)?,
+        .String(s) => w.write_osc_string_unchecked(mut out, s)?,
+        .Symbol(s) => w.write_osc_string_unchecked(mut out, s)?,
+        .Blob(b) => w.write_blob(mut out, b)?,
+        .Time(t) => w.write_time(mut out, t)?,
+        .Long(x) => w.write_long(mut out, x)?,
+        .Double(x) => w.write_double(mut out, x)?,
+        .Char(cp) => w.write_char(mut out, cp)?,
+        .Color(c) => w.write_color(mut out, c)?,
+        .Midi(m) => w.write_midi(mut out, m)?,
+        .Bool(_) => (),
+        .Nil => (),
+        .Inf => (),
+        .ArrayStart => (),
+        .ArrayEnd => (),
+    }
+}
+
+/// Write an OSC `#bundle` header (`"#bundle\0"` + 8-byte NTP `timetag` = 16 bytes).
+@inline(always)
+pub fn SliceOscWriter.write_bundle_header(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    timetag: OscTime,
+) fails { OscError } {
+    w.ensure(out, 16u64)?
+    let p: u64 = w.pos
+    std.bytes.store_u64_be_slice(mut out, p, BUNDLE_MAGIC_U64)
+    std.bytes.store_u64_be_slice(mut out, p + 8u64, timetag.to_u64())
+    w.pos = p + 16u64
+}
+
+/// Reserve a 4-byte big-endian length prefix for a bundle element or TCP frame.
+/// Complete it later with `end_element(mut out, mark)`.
+@inline(always)
+pub fn SliceOscWriter.begin_element(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+) -> OscLengthMark fails { OscError } {
+    w.ensure(out, 4u64)?
+    let len_pos: u64 = w.pos
+    std.bytes.store_u32_be_slice(mut out, len_pos, 0u32)
+    w.pos = len_pos + 4u64
+    OscLengthMark { len_pos, body_start: w.pos }
+}
+
+/// Patch the 4-byte length prefix reserved by `begin_element` with the exact
+/// number of bytes written since `mark.body_start`, returning the element length.
+@inline(always)
+pub fn SliceOscWriter.end_element(
+    w: SliceOscWriter,
+    mut out: [u8],
+    mark: OscLengthMark,
+) -> u64 fails { OscError } {
+    if w.pos < mark.body_start || mark.len_pos + 4u64 > out.len() {
+        fail .InvalidMark
+    }
+    let elem_len: u64 = w.pos - mark.body_start
+    if elem_len > MAX_OSC_I32_LEN.to_u64() {
+        fail .InvalidMark
+    }
+    std.bytes.store_u32_be_slice(mut out, mark.len_pos, elem_len.to_u32())
+    elem_len
+}
+
+/// Alias for `begin_element` when writing an OSC 1.0 TCP length-prefixed frame.
+@inline(always)
+pub fn SliceOscWriter.begin_tcp_frame(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+) -> OscLengthMark fails { OscError } {
+    w.begin_element(mut out)?
+}
+
+/// Alias for `end_element` when finishing an OSC 1.0 TCP length-prefixed frame.
+@inline(always)
+pub fn SliceOscWriter.end_tcp_frame(
+    w: SliceOscWriter,
+    mut out: [u8],
+    mark: OscLengthMark,
+) -> u64 fails { OscError } {
+    w.end_element(mut out, mark)?
+}
+
+// ---------------------------------------------------------------------------
+// Direct Owned-Packet Encoding into `mut [u8]` (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+priv fn write_owned_arg_tags_slice(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    args: [OscType],
+) fails { OscError } {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        match args[i] {
+            .Array(arr) => {
+                w.ensure(out, 1u64)?
+                out[w.pos] = 0x5Bu8 // '['
+                w.pos += 1u64
+                write_owned_arg_tags_slice(mut w, mut out, arr.content.view_of())?
+                w.ensure(out, 1u64)?
+                out[w.pos] = 0x5Du8 // ']'
+                w.pos += 1u64
+            },
+            _ => {
+                w.ensure(out, 1u64)?
+                out[w.pos] = args[i].type_tag()
+                w.pos += 1u64
+            },
+        }
+        i += 1u64
+    }
+}
+
+priv fn write_owned_arg_data_slice(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    args: [OscType],
+) fails { OscError } {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        match args[i] {
+            .Int(x) => w.write_int(mut out, x)?,
+            .Float(x) => w.write_float(mut out, x)?,
+            .String(s) => w.write_osc_string(mut out, s)?,
+            .Symbol(s) => w.write_osc_string(mut out, s)?,
+            .Blob(b) => w.write_blob(mut out, b.view_of())?,
+            .Time(t) => w.write_time(mut out, t)?,
+            .Long(x) => w.write_long(mut out, x)?,
+            .Double(x) => w.write_double(mut out, x)?,
+            .Char(cp) => w.write_char(mut out, cp)?,
+            .Color(c) => w.write_color(mut out, c)?,
+            .Midi(m) => w.write_midi(mut out, m)?,
+            .Bool(_) => (),
+            .Nil => (),
+            .Inf => (),
+            .Array(arr) => write_owned_arg_data_slice(mut w, mut out, arr.content.view_of())?,
+        }
+        i += 1u64
+    }
+}
+
+/// Encode an owned `OscMessage` directly into `mut out` via `SliceOscWriter`.
+pub fn SliceOscWriter.write_message(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    msg: OscMessage,
+) fails { OscError } {
+    w.write_osc_string(mut out, msg.addr)?
+    let tag_start: u64 = w.pos
+    w.ensure(out, 1u64)?
+    out[w.pos] = 0x2Cu8 // ','
+    w.pos += 1u64
+    write_owned_arg_tags_slice(mut w, mut out, msg.args.view_of())?
+    let tag_raw_len: u64 = w.pos - tag_start
+    let pad_bytes: u64 = padded_string_len(tag_raw_len) - tag_raw_len
+    w.ensure(out, pad_bytes)?
+    let k: u64 = 0u64
+    while k < pad_bytes {
+        out[w.pos + k] = 0u8
+        k += 1u64
+    }
+    w.pos += pad_bytes
+    write_owned_arg_data_slice(mut w, mut out, msg.args.view_of())?
+}
+
+/// Encode an owned `OscBundle` directly into `mut out` via `SliceOscWriter`.
+pub fn SliceOscWriter.write_bundle(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    bundle: OscBundle,
+) fails { OscError } {
+    w.write_bundle_header(mut out, bundle.timetag)?
+    let i: u64 = 0u64
+    let n: u64 = bundle.content.len()
+    while i < n {
+        let mark: OscLengthMark = w.begin_element(mut out)?
+        w.write_packet(mut out, bundle.content[i])?
+        let _ = w.end_element(mut out, mark)?
+        i += 1u64
+    }
+}
+
+/// Encode any owned `OscPacket` directly into `mut out` via `SliceOscWriter`.
+pub fn SliceOscWriter.write_packet(
+    mut w: SliceOscWriter,
+    mut out: [u8],
+    packet: OscPacket,
+) fails { OscError } {
+    match packet {
+        .Message(m) => w.write_message(mut out, m)?,
+        .Bundle(b) => w.write_bundle(mut out, b)?,
+    }
+}
+
+/// Encode an owned `OscPacket` directly into a caller-provided slice, returning
+/// the number of bytes written (zero heap allocations).
+pub fn encode_packet_into_slice(packet: OscPacket, mut out: [u8]) -> u64 fails { OscError } {
+    let w: SliceOscWriter = SliceOscWriter.new()
+    w.write_packet(mut out, packet)?
+    w.written_len()
+}
+
+/// Encode an owned `OscPacket` with a 4-byte BE TCP length prefix into `mut out`,
+/// returning the total number of bytes written (zero heap allocations).
+pub fn encode_tcp_into_slice(packet: OscPacket, mut out: [u8]) -> u64 fails { OscError } {
+    let w: SliceOscWriter = SliceOscWriter.new()
+    let mark: OscLengthMark = w.begin_tcp_frame(mut out)?
+    w.write_packet(mut out, packet)?
+    let _ = w.end_tcp_frame(mut out, mark)?
+    w.written_len()
+}
+
+// ---------------------------------------------------------------------------
+// Growable Owned Encoder (`encode`, `encode_into`, `encode_tcp`, `encode_string`)
+// ---------------------------------------------------------------------------
+
+/// Write a NUL-terminated 4-byte-padded OSC string into a `std.bytes.Bytes` buffer,
+/// returning the number of bytes appended (matching `rosc::encoder::encode_string_into`).
+pub fn encode_string_into(s: str, mut out: std.bytes.Bytes) -> u64 fails { OscError } {
+    let slen: u64 = s.len()
+    let nul: u64 = std.bytes.find_byte(s, 0u64, slen, 0u8)
+    if nul < slen {
+        fail .EmbeddedNullByte { offset: nul }
+    }
+    let padded: u64 = padded_string_len(slen)
+    let pad_bytes: u64 = padded - slen
+    out.push_str(s)
+    let k: u64 = 0u64
+    while k < pad_bytes {
+        out.push_byte(0u8)
+        k += 1u64
+    }
+    padded
+}
+
+/// Encode an OSC string into a fresh `Vec<u8>` (matching `rosc::encoder::encode_string`).
+pub fn encode_string(s: str) -> Vec<u8> fails { OscError } {
+    let padded: u64 = padded_string_len(s.len())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(padded)
+    let _ = encode_string_into(s, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_arg_tags_bytes(args: [OscType], mut out: std.bytes.Bytes) -> u64 {
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        match args[i] {
+            .Array(arr) => {
+                out.push_byte(0x5Bu8) // '['
+                written += 1u64
+                written += push_arg_tags_bytes(arr.content.view_of(), mut out)
+                out.push_byte(0x5Du8) // ']'
+                written += 1u64
+            },
+            _ => {
+                out.push_byte(args[i].type_tag())
+                written += 1u64
+            },
+        }
+        i += 1u64
+    }
+    written
+}
+
+priv fn push_arg_data_bytes(args: [OscType], mut out: std.bytes.Bytes) -> u64 fails { OscError } {
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        match args[i] {
+            .Int(x) => {
+                out.push_u32_be(x.to_u32())
+                written += 4u64
+            },
+            .Float(x) => {
+                out.push_u32_be(x.to_bits())
+                written += 4u64
+            },
+            .String(s) => {
+                written += encode_string_into(s, mut out)?
+            },
+            .Symbol(s) => {
+                written += encode_string_into(s, mut out)?
+            },
+            .Blob(b) => {
+                let blen: u64 = b.len()
+                if blen > MAX_OSC_I32_LEN.to_u64() {
+                    fail .InvalidBlobLength { offset: out.len(), length: MAX_OSC_I32_LEN }
+                }
+                let padded: u64 = padded_blob_len(blen)
+                let pad_bytes: u64 = padded - blen
+                out.push_u32_be(blen.to_u32())
+                out.push_bytes(b.view_of())
+                let k: u64 = 0u64
+                while k < pad_bytes {
+                    out.push_byte(0u8)
+                    k += 1u64
+                }
+                written += 4u64 + padded
+            },
+            .Time(t) => {
+                out.push_u32_be(t.seconds)
+                out.push_u32_be(t.fractional)
+                written += 8u64
+            },
+            .Long(x) => {
+                out.push_u64_be(x.to_u64())
+                written += 8u64
+            },
+            .Double(x) => {
+                out.push_u64_be(x.to_bits())
+                written += 8u64
+            },
+            .Char(cp) => {
+                if !is_valid_unicode_scalar(cp) {
+                    fail .InvalidChar { offset: out.len(), codepoint: cp }
+                }
+                out.push_u32_be(cp)
+                written += 4u64
+            },
+            .Color(c) => {
+                out.push_byte(c.red)
+                out.push_byte(c.green)
+                out.push_byte(c.blue)
+                out.push_byte(c.alpha)
+                written += 4u64
+            },
+            .Midi(m) => {
+                out.push_byte(m.port)
+                out.push_byte(m.status)
+                out.push_byte(m.data1)
+                out.push_byte(m.data2)
+                written += 4u64
+            },
+            .Bool(_) => (),
+            .Nil => (),
+            .Inf => (),
+            .Array(arr) => {
+                written += push_arg_data_bytes(arr.content.view_of(), mut out)?
+            },
+        }
+        i += 1u64
+    }
+    written
+}
+
+priv fn encode_message_into(msg: OscMessage, mut out: std.bytes.Bytes) -> u64 fails { OscError } {
+    let written: u64 = encode_string_into(msg.addr, mut out)?
+    out.push_byte(0x2Cu8) // ','
+    let tag_raw: u64 = 1u64 + push_arg_tags_bytes(msg.args.view_of(), mut out)
+    let pad_bytes: u64 = padded_string_len(tag_raw) - tag_raw
+    let k: u64 = 0u64
+    while k < pad_bytes {
+        out.push_byte(0u8)
+        k += 1u64
+    }
+    written += tag_raw + pad_bytes
+    written += push_arg_data_bytes(msg.args.view_of(), mut out)?
+    written
+}
+
+priv fn patch_u32_be_bytes(mut out: std.bytes.Bytes, at: u64, v: u32) {
+    let dst: [u8] = out.slice_mut(at, at + 4u64)
+    std.bytes.store_u32_be_slice(mut dst, 0u64, v)
+}
+
+priv fn encode_bundle_into(bundle: OscBundle, mut out: std.bytes.Bytes) -> u64 fails { OscError } {
+    out.push_u64_be(BUNDLE_MAGIC_U64)
+    out.push_u32_be(bundle.timetag.seconds)
+    out.push_u32_be(bundle.timetag.fractional)
+    let written: u64 = 16u64
+    let i: u64 = 0u64
+    let n: u64 = bundle.content.len()
+    while i < n {
+        let len_at: u64 = out.len()
+        out.push_u32_be(0u32)
+        let elem_len: u64 = encode_into(bundle.content[i], mut out)?
+        if elem_len > MAX_OSC_I32_LEN.to_u64() {
+            fail .InvalidMark
+        }
+        patch_u32_be_bytes(mut out, len_at, elem_len.to_u32())
+        written += 4u64 + elem_len
+        i += 1u64
+    }
+    written
+}
+
+/// Append an encoded OSC packet to a growable `std.bytes.Bytes` buffer,
+/// returning the number of bytes written (matching `rosc::encoder::encode_into`).
+pub fn encode_into(packet: OscPacket, mut out: std.bytes.Bytes) -> u64 fails { OscError } {
+    match packet {
+        .Message(m) => encode_message_into(m, mut out)?,
+        .Bundle(b) => encode_bundle_into(b, mut out)?,
+    }
+}
+
+/// Encode an OSC packet into a new `Vec<u8>` (matching `rosc::encoder::encode`).
+pub fn encode(packet: OscPacket) -> Vec<u8> fails { OscError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let _ = encode_into(packet, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Append a 4-byte BE length-prefixed OSC 1.0 TCP frame (for both messages and
+/// bundles) to `mut out`, returning the total number of bytes written.
+pub fn encode_into_tcp(packet: OscPacket, mut out: std.bytes.Bytes) -> u64 fails { OscError } {
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    let body_len: u64 = encode_into(packet, mut out)?
+    if body_len > MAX_OSC_I32_LEN.to_u64() {
+        fail .InvalidMark
+    }
+    patch_u32_be_bytes(mut out, len_at, body_len.to_u32())
+    4u64 + body_len
+}
+
+/// Encode an OSC packet with its 4-byte BE TCP length prefix into a new `Vec<u8>`.
+pub fn encode_tcp(packet: OscPacket) -> Vec<u8> fails { OscError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(68u64)
+    let _ = encode_into_tcp(packet, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,746 @@
+/// Core OSC 1.0 / 1.1 wire types, constants, padding helpers, anti-DoS limits,
+/// NTP fixed-point `OscTime` conversions, zero-allocation error taxonomy, and
+/// `rosc`-parity Display formatters.
+namespace osc_wire
+
+// ---------------------------------------------------------------------------
+// Wire Constants & Anti-DoS Limits
+// ---------------------------------------------------------------------------
+
+/// Common Ethernet MTU size in bytes (matching `rosc::decoder::MTU`).
+pub const MTU: u64 = 1536u64
+
+/// Default maximum nesting depth for `#bundle` packets and `[...]` arrays.
+pub const DEFAULT_MAX_DEPTH: u32 = 32u32
+
+/// Default maximum number of arguments per OSC message.
+pub const DEFAULT_MAX_ARGS: u32 = 65_536u32
+
+/// Default maximum OSC blob byte length (`16 MiB`).
+pub const DEFAULT_MAX_BLOB_LEN: u32 = 16_777_216u32
+
+/// Seconds between the NTP/OSC epoch (`1900-01-01T00:00:00Z`) and the Unix
+/// epoch (`1970-01-01T00:00:00Z`), per RFC 5905.
+pub const UNIX_EPOCH_OFFSET: u64 = 2_208_988_800u64
+
+/// Big-endian 64-bit representation of `"#bundle\0"`.
+pub const BUNDLE_MAGIC_U64: u64 = 0x2362_756E_646C_6500u64
+
+/// Maximum signed 32-bit length (`i32.MAX`) allowed by OSC 1.0 framing.
+pub const MAX_OSC_I32_LEN: u32 = 0x7FFF_FFFFu32
+
+/// Anti-DoS limits and validation mode for OSC decoding (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct OscLimits {
+    /// Maximum nesting depth for bundles and arrays (`0` disables nested bundles/arrays).
+    pub max_depth: u32,
+    /// Maximum number of arguments accepted in a single OSC message.
+    pub max_args: u32,
+    /// Maximum byte length of a single OSC blob (`b`) argument.
+    pub max_blob_len: u32,
+    /// When `true`, all string/blob 4-byte alignment padding bytes must be `0x00`.
+    pub strict_padding: bool,
+}
+
+/// Strict default limits (`max_depth: 32`, `max_args: 65_536`, `max_blob_len: 16 MiB`,
+/// `strict_padding: true`).
+@inline(always)
+pub fn OscLimits.default() -> OscLimits {
+    OscLimits {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_args: DEFAULT_MAX_ARGS,
+        max_blob_len: DEFAULT_MAX_BLOB_LEN,
+        strict_padding: true,
+    }
+}
+
+/// Permissive limits matching `rosc 0.11.4` padding leniency (`strict_padding: false`)
+/// while retaining anti-DoS nesting and size guards.
+@inline(always)
+pub fn OscLimits.permissive() -> OscLimits {
+    OscLimits {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_args: DEFAULT_MAX_ARGS,
+        max_blob_len: DEFAULT_MAX_BLOB_LEN,
+        strict_padding: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Padding & Unicode Validation Helpers
+// ---------------------------------------------------------------------------
+
+/// Round `pos` up to the next 4-byte (32-bit) boundary (`rosc::encoder::pad`).
+@inline(always)
+pub fn pad(pos: u64) -> u64 {
+    let rem: u64 = pos & 3u64
+    if rem == 0u64 { pos } else { pos + (4u64 - rem) }
+}
+
+/// Wire byte length of an OSC string of `raw_len` bytes (1..4 NUL padding bytes):
+/// `(raw_len + 4) & !3`.
+@inline(always)
+pub fn padded_string_len(raw_len: u64) -> u64 {
+    (raw_len + 4u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+}
+
+/// Wire byte length of an OSC blob body of `blob_len` bytes (0..3 zero padding bytes):
+/// `(blob_len + 3) & !3`.
+@inline(always)
+pub fn padded_blob_len(blob_len: u64) -> u64 {
+    (blob_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+}
+
+/// True iff `cp` is a valid Unicode scalar value (not a surrogate and `<= 0x10FFFF`).
+@inline(always)
+pub fn is_valid_unicode_scalar(cp: u32) -> bool {
+    cp <= 0x10_FFFFu32 && (cp < 0xD800u32 || cp > 0xDFFFu32)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation error returned by OSC decoders, encoders, and address validators.
+@derive(Copy, Eq, Show)
+pub enum OscError {
+    /// Input packet slice is empty.
+    EmptyPacket
+    /// Input ended before the expected wire bytes were available.
+    UnexpectedEof { offset: u64, needed: u64, available: u64 }
+    /// Packet did not start with a `'/'` message address or `"#bundle\0"`.
+    InvalidAddressOrBundle { offset: u64 }
+    /// OSC string lacked its terminating `0x00` byte.
+    MissingNullTerminator { offset: u64 }
+    /// Non-zero byte encountered inside 4-byte alignment padding under strict mode.
+    NonZeroPadding { offset: u64, raw: u8 }
+    /// OSC string bytes are not valid UTF-8.
+    InvalidUtf8 { offset: u64 }
+    /// OSC message type tag string did not begin with `','`.
+    MissingTypeTagComma { offset: u64 }
+    /// Unrecognized OSC type tag byte in a message type tag string.
+    UnknownTypeTag { offset: u64, tag: u8 }
+    /// Encountered `']'` outside any open `'['` array.
+    UnmatchedArrayClose { offset: u64 }
+    /// Reached end of type tag string with one or more unclosed `'['` arrays.
+    UnclosedArray { depth: u64 }
+    /// OSC `'c'` argument contained a codepoint outside Unicode scalar values.
+    InvalidChar { offset: u64, codepoint: u32 }
+    /// Bundle element had a negative (`> i32.MAX`) or zero length prefix.
+    InvalidBundleLength { offset: u64, length: u32 }
+    /// Bundle element declared length exceeds remaining bytes in the enclosing bundle.
+    BundleShorterThanExpected { offset: u64, declared: u64, available: u64 }
+    /// Blob argument declared a negative (`> i32.MAX`) length prefix.
+    InvalidBlobLength { offset: u64, length: u32 }
+    /// TCP length-prefixed frame had length `0` or `> i32.MAX`.
+    InvalidTcpLength { length: u32 }
+    /// Unexpected trailing bytes remained after decoding an exact OSC packet.
+    TrailingBytes { offset: u64, remaining: u64 }
+    /// Bundle or array nesting exceeded `OscLimits.max_depth`.
+    MaxDepthExceeded { max_depth: u64 }
+    /// Message argument count exceeded `OscLimits.max_args`.
+    MaxArgsExceeded { max_args: u64 }
+    /// Blob payload length exceeded `OscLimits.max_blob_len`.
+    MaxBlobExceeded { length: u64, max_len: u64 }
+    /// Caller-provided output slice was too small for the encoded bytes.
+    BufferTooSmall { needed: u64, available: u64 }
+    /// OSC address string violated OSC 1.0 address grammar.
+    InvalidAddress { offset: u64 }
+    /// OSC address pattern violated OSC 1.0 pattern grammar.
+    InvalidAddressPattern { offset: u64 }
+    /// Encoder attempted to write an OSC string containing an embedded NUL (`0x00`).
+    EmbeddedNullByte { offset: u64 }
+    /// Encoder mark/patch exceeded signed 32-bit length (`i32.MAX`) or invalid mark order.
+    InvalidMark
+}
+
+/// Error returned by Unix timestamp conversions on `OscTime`.
+@derive(Copy, Eq, Show)
+pub enum OscTimeError {
+    /// Timestamp precedes the Unix epoch (`1970-01-01T00:00:00Z`).
+    BeforeUnixEpoch
+    /// Timestamp exceeds what 32-bit NTP seconds can represent (`2036-02-07T06:28:15Z`).
+    Overflow
+    /// Subsecond nanoseconds value was `>= 1_000_000_000`.
+    InvalidNanos { nanos: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Core Value Types (`OscTime`, `OscColor`, `OscMidiMessage`)
+// ---------------------------------------------------------------------------
+
+/// NTP 64-bit fixed-point OSC time tag: seconds since `1900-01-01T00:00:00Z`
+/// and fractional seconds in units of `2^-32` seconds.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct OscTime {
+    pub seconds: u32,
+    pub fractional: u32,
+}
+
+/// Construct an `OscTime` from raw `(seconds, fractional)` NTP fields.
+@inline(always)
+pub fn OscTime.new(seconds: u32, fractional: u32) -> OscTime {
+    OscTime { seconds, fractional }
+}
+
+/// The special OSC 1.0 "immediately" time tag `(seconds: 0, fractional: 1)`.
+@inline(always)
+pub fn OscTime.immediate() -> OscTime {
+    OscTime { seconds: 0u32, fractional: 1u32 }
+}
+
+/// True iff this time tag is the special OSC 1.0 "immediately" tag `(0, 1)`.
+@inline(always)
+pub fn OscTime.is_immediate(t: OscTime) -> bool {
+    t.seconds == 0u32 && t.fractional == 1u32
+}
+
+/// Pack `(seconds, fractional)` into its 64-bit big-endian wire representation.
+@inline(always)
+pub fn OscTime.to_u64(t: OscTime) -> u64 {
+    (t.seconds.to_u64() << 32u64) | t.fractional.to_u64()
+}
+
+/// Unpack a 64-bit big-endian wire timestamp into `OscTime`.
+@inline(always)
+pub fn OscTime.from_u64(bits: u64) -> OscTime {
+    OscTime {
+        seconds: (bits >> 32u64).to_u32(),
+        fractional: (bits & 0xFFFF_FFFFu64).to_u32(),
+    }
+}
+
+/// Convert a Unix timestamp `(unix_secs, subsec_nanos)` into an `OscTime`.
+/// Rejects timestamps before `1970-01-01T00:00:00Z`, `subsec_nanos >= 1_000_000_000`,
+/// or timestamps overflowing 32-bit NTP seconds (matching `rosc::OscTime::try_from`).
+pub fn OscTime.from_unix(unix_secs: i64, subsec_nanos: u32) -> OscTime fails { OscTimeError } {
+    if unix_secs < 0i64 {
+        fail .BeforeUnixEpoch
+    }
+    if subsec_nanos >= 1_000_000_000u32 {
+        fail .InvalidNanos { nanos: subsec_nanos }
+    }
+    let u_secs: u64 = unix_secs.to_u64()
+    if u_secs > 0xFFFF_FFFFu64 - UNIX_EPOCH_OFFSET {
+        fail .Overflow
+    }
+    let ntp_secs: u32 = (u_secs + UNIX_EPOCH_OFFSET).to_u32()
+    // Exact integer rounding: round(nanos * 2^32 / 10^9).
+    // Max numerator: 999_999_999 * 4_294_967_296 + 500_000_000 = 4.294967e18 < u64.MAX.
+    let frac: u32 = ((subsec_nanos.to_u64() * 4_294_967_296u64 + 500_000_000u64) / 1_000_000_000u64).to_u32()
+    OscTime { seconds: ntp_secs, fractional: frac }
+}
+
+/// Convert an `OscTime` (`>= UNIX_EPOCH`) into `(unix_secs, subsec_nanos)`.
+/// Accurate to within 1 nanosecond (well inside `rosc`'s 5 ns tolerance).
+pub fn OscTime.to_unix(t: OscTime) -> (u64, u32) fails { OscTimeError } {
+    let sec64: u64 = t.seconds.to_u64()
+    if sec64 < UNIX_EPOCH_OFFSET {
+        fail .BeforeUnixEpoch
+    }
+    let unix_secs: u64 = sec64 - UNIX_EPOCH_OFFSET
+    // Exact integer rounding: round(fractional * 10^9 / 2^32).
+    // Max numerator: 4_294_967_295 * 1_000_000_000 + 2^31 = 4.294967e18 < u64.MAX.
+    let nanos64: u64 = (t.fractional.to_u64() * 1_000_000_000u64 + 2_147_483_648u64) >> 32u64
+    if nanos64 >= 1_000_000_000u64 {
+        (unix_secs + 1u64, 0u32)
+    } else {
+        (unix_secs, nanos64.to_u32())
+    }
+}
+
+/// Zero-allocation ISO-8601 UTC formatter (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`, 30 bytes)
+/// matching `rosc::OscTime::fmt` for times `>= 1970-01-01T00:00:00Z`.
+pub fn OscTime.format_iso8601_into(t: OscTime, mut out: [u8]) -> u64 fails { OscTimeError, OscError } {
+    if out.len() < 30u64 {
+        fail .BufferTooSmall { needed: 30u64, available: out.len() }
+    }
+    let (unix_secs, nanos): (u64, u32) = t.to_unix()?
+    let days: i64 = (unix_secs / 86_400u64).to_i64()
+    let sod: u64 = unix_secs % 86_400u64
+    let hour: u64 = sod / 3600u64
+    let rem_h: u64 = sod % 3600u64
+    let minute: u64 = rem_h / 60u64
+    let second: u64 = rem_h % 60u64
+
+    // Howard Hinnant's civil_from_days algorithm (exact Gregorian calendar).
+    let z: i64 = days + 719_468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe: u64 = (z - era * 146_097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y0: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let day: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: u64 = (y0 + (if month <= 2u64 { 1i64 } else { 0i64 })).to_u64()
+
+    write_digits(mut out, 0u64, 4u64, year)
+    out[4u64] = 0x2Du8 // '-'
+    write_digits(mut out, 5u64, 2u64, month)
+    out[7u64] = 0x2Du8 // '-'
+    write_digits(mut out, 8u64, 2u64, day)
+    out[10u64] = 0x54u8 // 'T'
+    write_digits(mut out, 11u64, 2u64, hour)
+    out[13u64] = 0x3Au8 // ':'
+    write_digits(mut out, 14u64, 2u64, minute)
+    out[16u64] = 0x3Au8 // ':'
+    write_digits(mut out, 17u64, 2u64, second)
+    out[19u64] = 0x2Eu8 // '.'
+    write_digits(mut out, 20u64, 9u64, nanos.to_u64())
+    out[29u64] = 0x5Au8 // 'Z'
+    30u64
+}
+
+priv fn write_digits(mut out: [u8], start: u64, count: u64, val0: u64) {
+    let val: u64 = val0
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        out[start + i] = (0x30u64 + (val % 10u64)).to_u8()
+        val /= 10u64
+    }
+}
+
+/// Format an `OscTime` as ISO-8601 UTC text (or `"{sec}.{frac}"` if before Unix epoch).
+pub fn OscTime.to_iso8601_str(t: OscTime) -> str {
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = t.format_iso8601_into(mut buf) ?? 0u64
+    if n == 30u64 {
+        (try std.text.from_utf8_slice(buf[0u64..30u64])).ok() ?? ""
+    } else {
+        "${t.seconds}.${t.fractional}"
+    }
+}
+
+/// An OSC 32-bit RGBA color (`r` type tag).
+@derive(Copy, Eq, Hash, Show)
+pub struct OscColor {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+    pub alpha: u8,
+}
+
+/// Construct an `OscColor`.
+@inline(always)
+pub fn OscColor.new(red: u8, green: u8, blue: u8, alpha: u8) -> OscColor {
+    OscColor { red, green, blue, alpha }
+}
+
+/// Pack RGBA bytes into a big-endian `u32`.
+@inline(always)
+pub fn OscColor.to_u32(c: OscColor) -> u32 {
+    (c.red.to_u32() << 24u32)
+        | (c.green.to_u32() << 16u32)
+        | (c.blue.to_u32() << 8u32)
+        | c.alpha.to_u32()
+}
+
+/// Unpack a big-endian `u32` into RGBA bytes.
+@inline(always)
+pub fn OscColor.from_u32(v: u32) -> OscColor {
+    OscColor {
+        red: ((v >> 24u32) & 0xFFu32).to_u8(),
+        green: ((v >> 16u32) & 0xFFu32).to_u8(),
+        blue: ((v >> 8u32) & 0xFFu32).to_u8(),
+        alpha: (v & 0xFFu32).to_u8(),
+    }
+}
+
+/// Format an `OscColor` matching `rosc::OscColor::fmt` (`{r,g,b,a}`).
+pub fn OscColor.to_display_str(c: OscColor) -> str {
+    "{${c.red},${c.green},${c.blue},${c.alpha}}"
+}
+
+/// A 4-byte OSC MIDI message (`m` type tag: port ID, status byte, data1, data2).
+@derive(Copy, Eq, Hash, Show)
+pub struct OscMidiMessage {
+    pub port: u8,
+    pub status: u8,
+    pub data1: u8,
+    pub data2: u8,
+}
+
+/// Construct an `OscMidiMessage`.
+@inline(always)
+pub fn OscMidiMessage.new(port: u8, status: u8, data1: u8, data2: u8) -> OscMidiMessage {
+    OscMidiMessage { port, status, data1, data2 }
+}
+
+/// Pack MIDI fields into a big-endian `u32`.
+@inline(always)
+pub fn OscMidiMessage.to_u32(m: OscMidiMessage) -> u32 {
+    (m.port.to_u32() << 24u32)
+        | (m.status.to_u32() << 16u32)
+        | (m.data1.to_u32() << 8u32)
+        | m.data2.to_u32()
+}
+
+/// Unpack a big-endian `u32` into `OscMidiMessage`.
+@inline(always)
+pub fn OscMidiMessage.from_u32(v: u32) -> OscMidiMessage {
+    OscMidiMessage {
+        port: ((v >> 24u32) & 0xFFu32).to_u8(),
+        status: ((v >> 16u32) & 0xFFu32).to_u8(),
+        data1: ((v >> 8u32) & 0xFFu32).to_u8(),
+        data2: (v & 0xFFu32).to_u8(),
+    }
+}
+
+priv fn push_hex_u8_upper(mut out: std.bytes.Bytes, b: u8) {
+    let hi: u8 = (b >> 4u8) & 0x0Fu8
+    let lo: u8 = b & 0x0Fu8
+    out.push_byte(if hi < 10u8 { 0x30u8 + hi } else { 0x37u8 + hi })
+    out.push_byte(if lo < 10u8 { 0x30u8 + lo } else { 0x37u8 + lo })
+}
+
+/// Format an `OscMidiMessage` matching `rosc::OscMidiMessage::fmt`
+/// (`{port:3, status:0xF0, data:0x1234}`).
+pub fn OscMidiMessage.to_display_str(m: OscMidiMessage) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    out.push_str("{port:")
+    out.push_u64(m.port.to_u64())
+    out.push_str(", status:0x")
+    push_hex_u8_upper(mut out, m.status)
+    out.push_str(", data:0x")
+    push_hex_u8_upper(mut out, m.data1)
+    push_hex_u8_upper(mut out, m.data2)
+    out.push_byte(0x7Du8) // '}'
+    (try out.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Owned Ergonomic DOM Types (`OscType`, `OscArray`, `OscMessage`, `OscBundle`, `OscPacket`)
+// ---------------------------------------------------------------------------
+
+/// Owned OSC array (`[`...`]` type tags), supporting arbitrary nesting.
+@derive(Eq, Show)
+pub struct OscArray {
+    pub content: Vec<OscType>,
+}
+
+/// Construct an `OscArray` from a `Vec<OscType>`.
+pub fn OscArray.new(move content: Vec<OscType>) -> OscArray {
+    OscArray { content }
+}
+
+/// Construct an empty `OscArray`.
+pub fn OscArray.empty() -> OscArray {
+    OscArray { content: Vec.new() }
+}
+
+/// Owned OSC 1.0 / 1.1 argument value.
+@derive(Eq, Show)
+pub enum OscType {
+    /// 32-bit big-endian two's-complement signed integer (`i`).
+    Int(i32)
+    /// 32-bit big-endian IEEE-754 floating-point number (`f`).
+    Float(f32)
+    /// NUL-terminated 4-byte-padded UTF-8 string (`s`).
+    String(str)
+    /// OSC 1.0 alternate / symbol string (`S`), encoded like `s`.
+    Symbol(str)
+    /// Length-prefixed 4-byte-padded opaque byte blob (`b`).
+    Blob(Vec<u8>)
+    /// 64-bit NTP fixed-point timestamp (`t`).
+    Time(OscTime)
+    /// 64-bit big-endian two's-complement signed integer (`h`).
+    Long(i64)
+    /// 64-bit big-endian IEEE-754 floating-point number (`d`).
+    Double(f64)
+    /// 32-bit big-endian Unicode scalar character (`c`).
+    Char(u32)
+    /// 32-bit RGBA color (`r`).
+    Color(OscColor)
+    /// 4-byte MIDI message (`m`).
+    Midi(OscMidiMessage)
+    /// Boolean (`T` for `true`, `F` for `false`; zero payload bytes).
+    Bool(bool)
+    /// Nested OSC array (`[`...`]`).
+    Array(OscArray)
+    /// Nil value (`N`; zero payload bytes).
+    Nil
+    /// Infinitum / Impulse value (`I`; zero payload bytes).
+    Inf
+}
+
+/// Return the primary ASCII type tag byte for an `OscType` (`'['` for `Array`).
+@inline(always)
+pub fn OscType.type_tag(v: OscType) -> u8 {
+    match v {
+        .Int(_) => 0x69u8,    // 'i'
+        .Float(_) => 0x66u8,  // 'f'
+        .String(_) => 0x73u8, // 's'
+        .Symbol(_) => 0x53u8, // 'S'
+        .Blob(_) => 0x62u8,   // 'b'
+        .Time(_) => 0x74u8,   // 't'
+        .Long(_) => 0x68u8,   // 'h'
+        .Double(_) => 0x64u8, // 'd'
+        .Char(_) => 0x63u8,   // 'c'
+        .Color(_) => 0x72u8,  // 'r'
+        .Midi(_) => 0x6Du8,   // 'm'
+        .Bool(b) => if b { 0x54u8 } else { 0x46u8 }, // 'T' / 'F'
+        .Array(_) => 0x5Bu8,  // '['
+        .Nil => 0x4Eu8,       // 'N'
+        .Inf => 0x49u8,       // 'I'
+    }
+}
+
+/// Extract `i32` if `OscType.Int`.
+pub fn OscType.as_int(v: OscType) -> Option<i32> {
+    if v is .Int(x) { .Some(x) } else { .None }
+}
+
+/// Extract `f32` if `OscType.Float`.
+pub fn OscType.as_float(v: OscType) -> Option<f32> {
+    if v is .Float(x) { .Some(x) } else { .None }
+}
+
+/// Extract `i64` if `OscType.Long`.
+pub fn OscType.as_long(v: OscType) -> Option<i64> {
+    if v is .Long(x) { .Some(x) } else { .None }
+}
+
+/// Extract `f64` if `OscType.Double`.
+pub fn OscType.as_double(v: OscType) -> Option<f64> {
+    if v is .Double(x) { .Some(x) } else { .None }
+}
+
+/// Extract `OscTime` if `OscType.Time`.
+pub fn OscType.as_time(v: OscType) -> Option<OscTime> {
+    if v is .Time(x) { .Some(x) } else { .None }
+}
+
+/// Extract Unicode scalar `u32` if `OscType.Char`.
+pub fn OscType.as_char(v: OscType) -> Option<u32> {
+    if v is .Char(x) { .Some(x) } else { .None }
+}
+
+/// Extract `OscColor` if `OscType.Color`.
+pub fn OscType.as_color(v: OscType) -> Option<OscColor> {
+    if v is .Color(x) { .Some(x) } else { .None }
+}
+
+/// Extract `OscMidiMessage` if `OscType.Midi`.
+pub fn OscType.as_midi(v: OscType) -> Option<OscMidiMessage> {
+    if v is .Midi(x) { .Some(x) } else { .None }
+}
+
+/// Extract `bool` if `OscType.Bool`.
+pub fn OscType.as_bool(v: OscType) -> Option<bool> {
+    if v is .Bool(x) { .Some(x) } else { .None }
+}
+
+/// True iff `v` is `OscType.Nil`.
+pub fn OscType.is_nil(v: OscType) -> bool {
+    v is .Nil
+}
+
+/// True iff `v` is `OscType.Inf`.
+pub fn OscType.is_inf(v: OscType) -> bool {
+    v is .Inf
+}
+
+/// Owned OSC message: address pattern and zero or more typed arguments.
+@derive(Eq, Show)
+pub struct OscMessage {
+    pub addr: str,
+    pub args: Vec<OscType>,
+}
+
+/// Construct an `OscMessage` with an address and argument list.
+pub fn OscMessage.new(move addr: str, move args: Vec<OscType>) -> OscMessage {
+    OscMessage { addr, args }
+}
+
+/// Construct an `OscMessage` with no arguments.
+pub fn OscMessage.empty(move addr: str) -> OscMessage {
+    OscMessage { addr, args: Vec.new() }
+}
+
+/// Owned OSC bundle: NTP time tag and zero or more nested packets.
+@derive(Eq, Show)
+pub struct OscBundle {
+    pub timetag: OscTime,
+    pub content: Vec<OscPacket>,
+}
+
+/// Construct an `OscBundle` from a time tag and nested packets.
+pub fn OscBundle.new(timetag: OscTime, move content: Vec<OscPacket>) -> OscBundle {
+    OscBundle { timetag, content }
+}
+
+/// Top-level owned OSC packet: either a single `Message` or a `Bundle`.
+@derive(Eq, Show)
+pub enum OscPacket {
+    Message(OscMessage)
+    Bundle(OscBundle)
+}
+
+// ---------------------------------------------------------------------------
+// `rosc`-Parity Human-Readable Display Formatting
+// ---------------------------------------------------------------------------
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn format_osc_type_into(v: OscType, mut out: std.bytes.Bytes) {
+    match v {
+        .Int(x) => {
+            out.push_str("(i) ")
+            out.push_i64(x.to_i64())
+        },
+        .Float(x) => {
+            out.push_str("(f) ")
+            out.push_str(std.text.show(x))
+        },
+        .String(s) => {
+            out.push_str("(s) ")
+            out.push_str(s)
+        },
+        .Symbol(s) => {
+            out.push_str("(S) ")
+            out.push_str(s)
+        },
+        .Blob(b) => {
+            out.push_str("(b)")
+            if b.len() > 0u64 {
+                out.push_str(" 0x")
+                let i: u64 = 0u64
+                while i < b.len() {
+                    push_hex_u8_upper(mut out, b[i])
+                    i += 1u64
+                }
+            }
+        },
+        .Time(t) => {
+            out.push_str("(t) ")
+            out.push_str(t.to_iso8601_str())
+        },
+        .Long(x) => {
+            out.push_str("(h) ")
+            out.push_i64(x)
+        },
+        .Double(x) => {
+            out.push_str("(d) ")
+            out.push_str(std.text.show(x))
+        },
+        .Char(cp) => {
+            out.push_str("(c) ")
+            push_utf8_scalar(mut out, cp)
+        },
+        .Color(c) => {
+            out.push_str("(r) ")
+            out.push_str(c.to_display_str())
+        },
+        .Midi(m) => {
+            out.push_str("(m) ")
+            out.push_str(m.to_display_str())
+        },
+        .Bool(b) => {
+            out.push_str(if b { "(T)" } else { "(F)" })
+        },
+        .Array(arr) => {
+            out.push_byte(0x5Bu8) // '['
+            let i: u64 = 0u64
+            while i < arr.content.len() {
+                if i > 0u64 {
+                    out.push_byte(0x2Cu8) // ','
+                }
+                format_osc_type_into(arr.content[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(0x5Du8) // ']'
+        },
+        .Nil => out.push_str("(N)"),
+        .Inf => out.push_str("(I)"),
+    }
+}
+
+/// Format an `OscType` matching `rosc::OscType::fmt`.
+pub fn format_osc_type(v: OscType) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_osc_type_into(v, mut out)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn format_osc_message_into(m: OscMessage, mut out: std.bytes.Bytes) {
+    out.push_str(m.addr)
+    out.push_str(", ")
+    let i: u64 = 0u64
+    while i < m.args.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        format_osc_type_into(m.args[i], mut out)
+        i += 1u64
+    }
+}
+
+/// Format an `OscMessage` matching `rosc::OscMessage::fmt`.
+pub fn format_osc_message(m: OscMessage) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_osc_message_into(m, mut out)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn format_osc_packet_into(p: OscPacket, mut out: std.bytes.Bytes) {
+    match p {
+        .Message(m) => format_osc_message_into(m, mut out),
+        .Bundle(b) => {
+            out.push_str("#bundle ")
+            out.push_str(b.timetag.to_iso8601_str())
+            out.push_str(" { ")
+            let i: u64 = 0u64
+            while i < b.content.len() {
+                if i > 0u64 {
+                    out.push_str("; ")
+                }
+                format_osc_packet_into(b.content[i], mut out)
+                i += 1u64
+            }
+            out.push_str(" }")
+        },
+    }
+}
+
+/// Format an `OscBundle` matching `rosc::OscBundle::fmt`.
+pub fn format_osc_bundle(b: OscBundle) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("#bundle ")
+    out.push_str(b.timetag.to_iso8601_str())
+    out.push_str(" { ")
+    let i: u64 = 0u64
+    while i < b.content.len() {
+        if i > 0u64 {
+            out.push_str("; ")
+        }
+        format_osc_packet_into(b.content[i], mut out)
+        i += 1u64
+    }
+    out.push_str(" }")
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Format an `OscPacket` matching `rosc::OscPacket::fmt`.
+pub fn format_osc_packet(p: OscPacket) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_osc_packet_into(p, mut out)
+    (try out.to_str()).ok() ?? ""
+}
