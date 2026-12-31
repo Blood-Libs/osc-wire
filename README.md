@@ -136,6 +136,27 @@ assert tail.len() == 0u64 && decoded == pkt
 - `OscTime.to_unix` / `format_iso8601_into` cover NTP timestamps at or after the Unix epoch
   (`1970-01-01T00:00:00Z` through `2036-02-07T06:28:15Z`), matching `rosc 0.11.4`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rosc` 0.11.4 using identical fixtures, identical FNV-1a 64-bit output checksums (`2276797174850416662`), ABBA interleaving, and `5×` liveness gates. Full harness and all 290 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 284-osc-wire Benchmark Workload (OSC 1.0/1.1 Binary Wire Decode, Recursive Traversal & Re-Encode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.394 ms/call | 1.334 ms/call | **Blood 3.38× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1912 KiB | 2236 KiB | -14% |
+| **Native ELF binary** (stripped release) | 156.3 KiB | 315.5 KiB | -50% |
+| **Release build time** (cold) | 2.4s | 3.9s | 1.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.487 ms/call | 1.910 ms/call | **Blood 3.92× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 21.5 KiB / **8.6 KiB** | 36.2 KiB / 13.9 KiB | -38% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 20.5 KiB / **8.9 KiB** | 32.9 KiB / 14.2 KiB | -37% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0` (1.16s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.38× faster natively** (`0.394 ms` vs `1.334 ms`) and **Blood is 3.92× faster in WASM32** (-37% `Oz` gz), with `0 unsafe`, `caps: []`, -50% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
