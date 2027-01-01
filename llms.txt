@@ -24,3 +24,6 @@
 - `decoder.blood` (181 LOC, 8 pub fn, 0 pub types)
 - `types.blood` (746 LOC, 8 pub fn, 18 pub types)
 - `writer.blood` (668 LOC, 8 pub fn, 2 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
