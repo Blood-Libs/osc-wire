@@ -1,0 +1,26 @@
+# osc-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Open Sound Control 1.0/1.1 binary wire codec & address pattern matcher: all 15 OSC tags + nested arrays/bundles, zero-regex glob matcher, @budget(max_heap_allocs: 0) & 100% rosc 0.11.4 parity
+
+- Version: v0.1.0
+- Package name: osc_wire
+- Install: `blood pkg add github:Blood-Libs/osc-wire@v0.1.0 --name osc_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/osc-wire
+- Docs: https://blood-libs.github.io/osc-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.394 ms vs Rust 1.334 ms (3.38x Rust/Blood)
+- WASM32: Blood 0.487 ms vs Rust 1.910 ms
+- Native ELF: Blood 156.3 KiB vs Rust 315.5 KiB (-50%)
+- Peak RSS: Blood 1912 KiB vs Rust 2236 KiB (-14%)
+
+## Modules (5 source files, 4650 LOC, 37 pub fn)
+- `address.blood` (521 LOC, 7 pub fn, 3 pub types)
+- `cursor.blood` (714 LOC, 6 pub fn, 9 pub types)
+- `decoder.blood` (181 LOC, 8 pub fn, 0 pub types)
+- `types.blood` (746 LOC, 8 pub fn, 18 pub types)
+- `writer.blood` (668 LOC, 8 pub fn, 2 pub types)
